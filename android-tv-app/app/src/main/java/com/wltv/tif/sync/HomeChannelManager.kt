@@ -25,6 +25,7 @@ object HomeChannelManager {
     private const val FAV_PROVIDER_ID = "wltv_home_favorites"
     private const val LIST_PROVIDER_PREFIX = "wltv_home_list_"
 
+    @Synchronized
     fun syncHomeChannels(
         context: Context,
         lists: List<WltvList>,
@@ -202,35 +203,47 @@ object HomeChannelManager {
         }
 
         val total = items.size
+        val fallbackAppLogo = "android.resource://${context.packageName}/${R.drawable.wltv_logo}"
         val valuesList = items.mapIndexed { idx, (ch, listName) ->
             val progs = epgPrograms[ch.tvgId].orEmpty()
             val currentProg = progs.firstOrNull { nowMs in it.startMs..it.stopMs } ?: progs.firstOrNull()
-            val chLogo = ch.tvgLogo.ifBlank { epgIcons[ch.tvgId].orEmpty() }
+            val chLogo = ch.tvgLogo.ifBlank { epgIcons[ch.tvgId].orEmpty() }.ifBlank { fallbackAppLogo }
             val poster = currentProg?.icon?.ifBlank { chLogo } ?: chLogo
-            val desc = if (currentProg != null && currentProg.title.isNotBlank()) {
-                if (currentProg.desc.isNotBlank()) "${currentProg.title} - ${currentProg.desc}" else currentProg.title
+            val titleText = if (currentProg != null && currentProg.title.isNotBlank()) {
+                "${ch.name} • ${currentProg.title}"
             } else {
-                ch.group.ifBlank { listName }
+                ch.name
             }
+            val desc = currentProg?.desc?.ifBlank { ch.group.ifBlank { listName } }
+                ?: ch.group.ifBlank { listName }
             val key = FavoritesStore.keyFor(ch)
             val intentUri = Uri.parse("wltv://play?key=${Uri.encode(key)}")
 
-            PreviewProgram.Builder()
+            val builder = PreviewProgram.Builder()
                 .setChannelId(channelId)
                 .setType(TvContractCompat.PreviewPrograms.TYPE_CHANNEL)
-                .setTitle(ch.name)
+                .setTitle(titleText)
+                .setAuthor(ch.name)
                 .setDescription(desc)
-                .apply {
-                    if (poster.isNotBlank()) {
-                        setPosterArtUri(Uri.parse(poster))
-                    }
-                }
+                .setPosterArtUri(Uri.parse(poster))
+                .setThumbnailUri(Uri.parse(chLogo))
                 .setPosterArtAspectRatio(TvContractCompat.PreviewPrograms.ASPECT_RATIO_16_9)
                 .setIntentUri(intentUri)
                 .setInternalProviderId(key)
                 .setWeight(total - idx)
-                .build()
-                .toContentValues()
+
+            if (currentProg != null && currentProg.stopMs > currentProg.startMs) {
+                val durMs = (currentProg.stopMs - currentProg.startMs).coerceAtLeast(1L)
+                val posMs = (nowMs - currentProg.startMs).coerceIn(0L, durMs)
+                builder
+                    .setLive(nowMs in currentProg.startMs..currentProg.stopMs)
+                    .setStartTimeUtcMillis(currentProg.startMs)
+                    .setEndTimeUtcMillis(currentProg.stopMs)
+                    .setDurationMillis(durMs.toInt())
+                    .setLastPlaybackPositionMillis(posMs.toInt())
+            }
+
+            builder.build().toContentValues()
         }
 
         if (valuesList.isNotEmpty()) {
@@ -242,6 +255,7 @@ object HomeChannelManager {
                     Log.w(TAG, "bulkInsert preview programs failed: ${it.message}")
                 }
             }
+            Log.d(TAG, "Synced $total preview programs to channelId=$channelId")
         }
     }
 }

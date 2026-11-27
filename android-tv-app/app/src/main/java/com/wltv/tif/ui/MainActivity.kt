@@ -617,9 +617,10 @@ private fun WltvUnifiedApp(
         }
     }
 
-    // Sync Android TV Home Screen Preview Channels when data or Home settings change
-    LaunchedEffect(isLoading, homeConfigVersion, favorites.size, unifiedChannels.size) {
+    // Sync Android TV Home Screen Preview Channels when data, EPG, or Home settings change
+    LaunchedEffect(isLoading, homeConfigVersion, favorites.size, unifiedChannels.size, epgPrograms.size, epgIcons.size) {
         if (!isLoading && allRemoteLists.isNotEmpty() && unifiedChannels.isNotEmpty()) {
+            delay(400)
             withContext(Dispatchers.IO) {
                 HomeChannelManager.syncHomeChannels(
                     context = context,
