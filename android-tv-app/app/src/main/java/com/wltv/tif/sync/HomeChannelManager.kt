@@ -194,12 +194,37 @@ object HomeChannelManager {
         nowMs: Long
     ) {
         val resolver = context.contentResolver
+        // TvProvider rejects WHERE selection on PreviewPrograms.CONTENT_URI; use buildPreviewProgramsUriForChannel
         runCatching {
-            resolver.delete(
-                TvContractCompat.PreviewPrograms.CONTENT_URI,
-                "${TvContractCompat.PreviewPrograms.COLUMN_CHANNEL_ID}=?",
-                arrayOf(channelId.toString())
-            )
+            val chProgramsUri = TvContractCompat.buildPreviewProgramsUriForChannel(channelId)
+            val deleted = resolver.delete(chProgramsUri, null, null)
+            Log.d(TAG, "Deleted $deleted existing programs for channelId=$channelId via channel URI")
+        }.onFailure {
+            Log.w(TAG, "Channel-URI delete failed for channelId=$channelId: ${it.message}")
+        }
+
+        // Fallback cleanup: query any remaining programs for this channel and delete by item URI
+        runCatching {
+            val chProgramsUri = TvContractCompat.buildPreviewProgramsUriForChannel(channelId)
+            resolver.query(
+                chProgramsUri,
+                arrayOf(TvContractCompat.PreviewPrograms._ID),
+                null,
+                null,
+                null
+            )?.use { c ->
+                val idIdx = c.getColumnIndex(TvContractCompat.PreviewPrograms._ID)
+                var extraDeleted = 0
+                while (c.moveToNext()) {
+                    if (idIdx >= 0) {
+                        val pid = c.getLong(idIdx)
+                        extraDeleted += resolver.delete(TvContractCompat.buildPreviewProgramUri(pid), null, null)
+                    }
+                }
+                if (extraDeleted > 0) Log.d(TAG, "Fallback deleted $extraDeleted extra programs for channelId=$channelId")
+            }
+        }.onFailure {
+            Log.w(TAG, "Fallback cleanup query failed for channelId=$channelId: ${it.message}")
         }
 
         val total = items.size
@@ -219,9 +244,11 @@ object HomeChannelManager {
             val key = FavoritesStore.keyFor(ch)
             val intentUri = Uri.parse("wltv://play?key=${Uri.encode(key)}")
 
+            val hasTiming = currentProg != null && currentProg.stopMs > currentProg.startMs
             val builder = PreviewProgram.Builder()
                 .setChannelId(channelId)
-                .setType(TvContractCompat.PreviewPrograms.TYPE_CHANNEL)
+                // TYPE_TV_EPISODE enables the playback progress bar in Android TV Launcher
+                .setType(if (hasTiming) TvContractCompat.PreviewPrograms.TYPE_TV_EPISODE else TvContractCompat.PreviewPrograms.TYPE_CHANNEL)
                 .setTitle(titleText)
                 .setAuthor(ch.name)
                 .setDescription(desc)
@@ -232,9 +259,9 @@ object HomeChannelManager {
                 .setInternalProviderId(key)
                 .setWeight(total - idx)
 
-            if (currentProg != null && currentProg.stopMs > currentProg.startMs) {
+            if (hasTiming && currentProg != null) {
                 val durMs = (currentProg.stopMs - currentProg.startMs).coerceAtLeast(1L)
-                val posMs = (nowMs - currentProg.startMs).coerceIn(0L, durMs)
+                val posMs = (nowMs - currentProg.startMs).coerceIn(1L, durMs)
                 builder
                     .setLive(nowMs in currentProg.startMs..currentProg.stopMs)
                     .setStartTimeUtcMillis(currentProg.startMs)
@@ -247,15 +274,14 @@ object HomeChannelManager {
         }
 
         if (valuesList.isNotEmpty()) {
-            // Insert in chunks to avoid Binder transaction size limits on large lists
             for (chunk in valuesList.chunked(100)) {
                 runCatching {
-                    resolver.bulkInsert(TvContractCompat.PreviewPrograms.CONTENT_URI, chunk.toTypedArray())
+                    val inserted = resolver.bulkInsert(TvContractCompat.PreviewPrograms.CONTENT_URI, chunk.toTypedArray())
+                    Log.d(TAG, "bulkInsert inserted=$inserted programs to channelId=$channelId")
                 }.onFailure {
-                    Log.w(TAG, "bulkInsert preview programs failed: ${it.message}")
+                    Log.e(TAG, "bulkInsert preview programs failed: ${it.message}")
                 }
             }
-            Log.d(TAG, "Synced $total preview programs to channelId=$channelId")
         }
     }
 }
