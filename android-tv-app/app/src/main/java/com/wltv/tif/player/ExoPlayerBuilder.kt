@@ -108,6 +108,22 @@ object ExoPlayerBuilder {
     }
 
     @OptIn(UnstableApi::class)
+    fun applySubtitlesEnabled(player: ExoPlayer, enabled: Boolean) {
+        val params = player.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
+            .apply {
+                if (enabled) {
+                    setPreferredTextLanguages("it", "ita", "en", "eng")
+                } else {
+                    setPreferredTextLanguage(null)
+                }
+            }
+            .build()
+        player.trackSelectionParameters = params
+    }
+
+    @OptIn(UnstableApi::class)
     fun buildAndPrepare(context: Context, stream: ResolvedStream): ExoPlayer {
         val source = buildMediaSource(stream)
         return createFastPlayer(context).apply {

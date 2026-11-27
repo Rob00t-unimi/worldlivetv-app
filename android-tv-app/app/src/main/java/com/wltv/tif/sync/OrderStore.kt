@@ -5,6 +5,18 @@ import com.wltv.tif.bridge.WltvChannel
 import com.wltv.tif.bridge.WltvList
 import org.json.JSONArray
 
+enum class HomeChannelMode {
+    TOP_N,
+    ALL,
+    FAVORITES
+}
+
+data class HomeListConfig(
+    val enabled: Boolean = false,
+    val mode: HomeChannelMode = HomeChannelMode.TOP_N,
+    val topN: Int = 15
+)
+
 object OrderStore {
     private const val PREFS_NAME = "wltv_custom_order"
     private const val KEY_LIST_ORDER = "list_order"
@@ -12,6 +24,51 @@ object OrderStore {
     private const val KEY_ENABLED_LISTS = "enabled_lists"
     private const val KEY_LAST_CHANNEL = "last_channel_key"
     private const val KEY_AUTO_HIDE_BROKEN = "auto_hide_broken"
+    private const val KEY_SUBTITLES_ENABLED = "subtitles_enabled"
+    private const val KEY_HOME_FAVORITES_ENABLED = "home_favorites_enabled"
+
+    fun isSubtitlesEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SUBTITLES_ENABLED, false)
+    }
+
+    fun setSubtitlesEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SUBTITLES_ENABLED, enabled)
+            .apply()
+    }
+
+    fun isHomeFavoritesEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HOME_FAVORITES_ENABLED, false)
+    }
+
+    fun setHomeFavoritesEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_HOME_FAVORITES_ENABLED, enabled)
+            .apply()
+    }
+
+    fun getHomeListConfig(context: Context, listId: String): HomeListConfig {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val enabled = prefs.getBoolean("home_list_enabled_$listId", false)
+        val modeName = prefs.getString("home_list_mode_$listId", HomeChannelMode.TOP_N.name)
+        val mode = runCatching { HomeChannelMode.valueOf(modeName ?: HomeChannelMode.TOP_N.name) }
+            .getOrDefault(HomeChannelMode.TOP_N)
+        val topN = prefs.getInt("home_list_topn_$listId", 15).coerceAtLeast(1)
+        return HomeListConfig(enabled = enabled, mode = mode, topN = topN)
+    }
+
+    fun setHomeListConfig(context: Context, listId: String, config: HomeListConfig) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("home_list_enabled_$listId", config.enabled)
+            .putString("home_list_mode_$listId", config.mode.name)
+            .putInt("home_list_topn_$listId", config.topN.coerceAtLeast(1))
+            .apply()
+    }
 
     fun isAutoHideBrokenEnabled(context: Context): Boolean {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

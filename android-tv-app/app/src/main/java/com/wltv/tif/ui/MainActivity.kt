@@ -105,6 +105,8 @@ import com.wltv.tif.bridge.WltvList
 import com.wltv.tif.player.ExoPlayerBuilder
 import com.wltv.tif.sync.ChannelBlacklist
 import com.wltv.tif.sync.FavoritesStore
+import com.wltv.tif.sync.HomeChannelManager
+import com.wltv.tif.sync.HomeChannelMode
 import com.wltv.tif.sync.LocalDataCache
 import com.wltv.tif.sync.LogoCache
 import com.wltv.tif.sync.OrderStore
@@ -167,14 +169,18 @@ class MainActivity : ComponentActivity() {
     private var osdProgramOffset by mutableIntStateOf(0)
     private var modalOpen by mutableStateOf(false)
     private var movingActive by mutableStateOf(false)
+    private var pendingDeepLinkKey by mutableStateOf<String?>(null)
     private var osdJob: Job? = null
 
     @OptIn(UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        pendingDeepLinkKey = intent?.data?.getQueryParameter("key")
 
-        player = ExoPlayerBuilder.createFastPlayer(this)
+        player = ExoPlayerBuilder.createFastPlayer(this).also {
+            ExoPlayerBuilder.applySubtitlesEnabled(it, OrderStore.isSubtitlesEnabled(this))
+        }
 
         setContent {
             MaterialTheme(
@@ -193,6 +199,8 @@ class MainActivity : ComponentActivity() {
                     currentPlayingIndex = currentPlayingIndex,
                     zapSignal = zapSignal,
                     osdProgramOffset = osdProgramOffset,
+                    pendingDeepLinkKey = pendingDeepLinkKey,
+                    onDeepLinkHandled = { pendingDeepLinkKey = null },
                     onModalStateChanged = { modalOpen = it },
                     onMovingStateChanged = { movingActive = it },
                     onSetBuffering = { isBuffering = it },
@@ -205,6 +213,15 @@ class MainActivity : ComponentActivity() {
                     }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val key = intent.data?.getQueryParameter("key")
+        if (!key.isNullOrBlank()) {
+            pendingDeepLinkKey = key
         }
     }
 
@@ -296,6 +313,8 @@ private fun WltvUnifiedApp(
     currentPlayingIndex: Int,
     zapSignal: Int,
     osdProgramOffset: Int,
+    pendingDeepLinkKey: String?,
+    onDeepLinkHandled: () -> Unit,
     onModalStateChanged: (Boolean) -> Unit,
     onMovingStateChanged: (Boolean) -> Unit,
     onSetBuffering: (Boolean) -> Unit,
@@ -326,6 +345,9 @@ private fun WltvUnifiedApp(
     var detailChannelFullEpg by remember { mutableStateOf<List<EpgProgram>>(emptyList()) }
     var showSettingsModal by remember { mutableStateOf(false) }
     var autoHideBroken by remember { mutableStateOf(OrderStore.isAutoHideBrokenEnabled(context)) }
+    var subtitlesEnabled by remember { mutableStateOf(OrderStore.isSubtitlesEnabled(context)) }
+    var homeFavoritesEnabled by remember { mutableStateOf(OrderStore.isHomeFavoritesEnabled(context)) }
+    var homeConfigVersion by remember { mutableIntStateOf(0) }
 
     var isLoading by remember { mutableStateOf(true) }
     var statusLabel by remember { mutableStateOf("Loading...") }
@@ -568,9 +590,38 @@ private fun WltvUnifiedApp(
         }
     }
 
+    // Handle deep-link playback from Android TV Home Screen Preview Programs
+    LaunchedEffect(pendingDeepLinkKey, activeUnifiedChannels) {
+        val key = pendingDeepLinkKey
+        if (!key.isNullOrBlank() && activeUnifiedChannels.isNotEmpty()) {
+            val idx = activeUnifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == key }
+            if (idx >= 0) {
+                autoPlayedInitial = true
+                onDeepLinkHandled()
+                playChannelAt(idx)
+            }
+        }
+    }
+
+    // Sync Android TV Home Screen Preview Channels when data or Home settings change
+    LaunchedEffect(isLoading, homeConfigVersion, favorites.size, unifiedChannels.size) {
+        if (!isLoading && allRemoteLists.isNotEmpty() && unifiedChannels.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                HomeChannelManager.syncHomeChannels(
+                    context = context,
+                    lists = allRemoteLists,
+                    channels = unifiedChannels,
+                    favorites = favorites,
+                    epgPrograms = epgPrograms,
+                    epgIcons = epgIcons
+                )
+            }
+        }
+    }
+
     // Auto-start on last watched channel once activeUnifiedChannels is ready
     LaunchedEffect(activeUnifiedChannels.isNotEmpty()) {
-        if (!autoPlayedInitial && activeUnifiedChannels.isNotEmpty()) {
+        if (!autoPlayedInitial && pendingDeepLinkKey.isNullOrBlank() && activeUnifiedChannels.isNotEmpty()) {
             val lastKey = OrderStore.getLastChannelKey(context)
             if (!lastKey.isNullOrBlank()) {
                 val idx = activeUnifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == lastKey }
@@ -1395,7 +1446,7 @@ private fun WltvUnifiedApp(
                 ) {
                     Column(
                         modifier = Modifier
-                            .fillMaxWidth(0.62f)
+                            .fillMaxWidth(0.80f)
                             .clip(RoundedCornerShape(14.dp))
                             .background(BgObsidianSolid)
                             .border(1.dp, DividerSubtle, RoundedCornerShape(14.dp))
@@ -1407,7 +1458,7 @@ private fun WltvUnifiedApp(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Settings & Visible Lists",
+                                text = "Settings, Subtitles & Home Channels",
                                 color = AccentCyan,
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold
@@ -1462,8 +1513,40 @@ private fun WltvUnifiedApp(
                                         contentDescription = null,
                                         tint = if (autoHideBroken) AccentEmerald else TextSecondary
                                     )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text(text = "Auto-hide unavailable channels", color = TextPrimary, fontSize = 14.sp)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(text = "Auto-hide unavailable", color = TextPrimary, fontSize = 14.sp)
+                                }
+                            }
+
+                            Surface(
+                                onClick = {
+                                    val next = !subtitlesEnabled
+                                    subtitlesEnabled = next
+                                    OrderStore.setSubtitlesEnabled(context, next)
+                                    ExoPlayerBuilder.applySubtitlesEnabled(player, next)
+                                },
+                                shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                colors = ClickableSurfaceDefaults.colors(
+                                    containerColor = CardSurface,
+                                    focusedContainerColor = CardFocused,
+                                    contentColor = TextPrimary,
+                                    focusedContentColor = TextPrimary
+                                ),
+                                border = ClickableSurfaceDefaults.border(
+                                    focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = if (subtitlesEnabled) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                        contentDescription = null,
+                                        tint = if (subtitlesEnabled) AccentCyan else TextSecondary
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(text = "Subtitles", color = TextPrimary, fontSize = 14.sp)
                                 }
                             }
 
@@ -1521,47 +1604,188 @@ private fun WltvUnifiedApp(
                             }
                         }
 
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Dedicated Home Screen channel for All Favorites
+                        Surface(
+                            onClick = {
+                                val next = !homeFavoritesEnabled
+                                homeFavoritesEnabled = next
+                                OrderStore.setHomeFavoritesEnabled(context, next)
+                                homeConfigVersion += 1
+                            },
+                            shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                            colors = ClickableSurfaceDefaults.colors(
+                                containerColor = CardSurface,
+                                focusedContainerColor = CardFocused,
+                                contentColor = TextPrimary,
+                                focusedContentColor = TextPrimary
+                            ),
+                            border = ClickableSurfaceDefaults.border(
+                                focusedBorder = Border(BorderStroke(2.dp, AccentGold), shape = RoundedCornerShape(8.dp))
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = if (homeFavoritesEnabled) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                    contentDescription = null,
+                                    tint = if (homeFavoritesEnabled) AccentGold else TextSecondary
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = "Android TV Home Row: All Favorites (${favorites.size})",
+                                    color = AccentGold,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
                         Spacer(modifier = Modifier.height(10.dp))
                         LazyColumn(
-                            modifier = Modifier.height(290.dp),
+                            modifier = Modifier.height(270.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             itemsIndexed(
                                 items = allRemoteLists,
-                                key = { _, l -> l.id }
+                                key = { _, l -> "${l.id}_$homeConfigVersion" }
                             ) { _, list ->
                                 val enabled = enabledListIds.contains(list.id)
-                                Surface(
-                                    onClick = {
-                                        val next = enabledListIds.toMutableSet()
-                                        if (enabled) next.remove(list.id) else next.add(list.id)
-                                        enabledListIds = next
-                                        OrderStore.saveEnabledListIds(context, next)
-                                        statusLabel = "Channels (${unifiedChannels.count { next.contains(it.listId) }})"
-                                    },
-                                    shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
-                                    colors = ClickableSurfaceDefaults.colors(
-                                        containerColor = CardSurface,
-                                        focusedContainerColor = CardFocused,
-                                        contentColor = TextPrimary,
-                                        focusedContentColor = TextPrimary
-                                    ),
-                                    border = ClickableSurfaceDefaults.border(
-                                        focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
-                                    ),
-                                    modifier = Modifier.fillMaxWidth()
+                                val homeCfg = OrderStore.getHomeListConfig(context, list.id)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(11.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                    Surface(
+                                        onClick = {
+                                            val next = enabledListIds.toMutableSet()
+                                            if (enabled) next.remove(list.id) else next.add(list.id)
+                                            enabledListIds = next
+                                            OrderStore.saveEnabledListIds(context, next)
+                                            statusLabel = "Channels (${unifiedChannels.count { next.contains(it.listId) }})"
+                                        },
+                                        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                        colors = ClickableSurfaceDefaults.colors(
+                                            containerColor = CardSurface,
+                                            focusedContainerColor = CardFocused,
+                                            contentColor = TextPrimary,
+                                            focusedContentColor = TextPrimary
+                                        ),
+                                        border = ClickableSurfaceDefaults.border(
+                                            focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
+                                        ),
+                                        modifier = Modifier.weight(1f)
                                     ) {
-                                        Icon(
-                                            imageVector = if (enabled) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
-                                            contentDescription = null,
-                                            tint = if (enabled) AccentCyan else TextSecondary
+                                        Row(
+                                            modifier = Modifier.padding(11.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = if (enabled) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                                contentDescription = null,
+                                                tint = if (enabled) AccentCyan else TextSecondary
+                                            )
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Text(text = list.name, color = TextPrimary, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+
+                                    // Home Screen Preview toggle per list
+                                    Surface(
+                                        onClick = {
+                                            OrderStore.setHomeListConfig(context, list.id, homeCfg.copy(enabled = !homeCfg.enabled))
+                                            homeConfigVersion += 1
+                                        },
+                                        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                        colors = ClickableSurfaceDefaults.colors(
+                                            containerColor = if (homeCfg.enabled) CardSelected else CardSurface,
+                                            focusedContainerColor = CardFocused,
+                                            contentColor = TextPrimary,
+                                            focusedContentColor = TextPrimary
+                                        ),
+                                        border = ClickableSurfaceDefaults.border(
+                                            focusedBorder = Border(BorderStroke(2.dp, AccentEmerald), shape = RoundedCornerShape(8.dp))
                                         )
-                                        Spacer(modifier = Modifier.width(12.dp))
-                                        Text(text = list.name, color = TextPrimary, fontSize = 15.sp)
+                                    ) {
+                                        Text(
+                                            text = if (homeCfg.enabled) "Home: ON" else "Home: OFF",
+                                            color = if (homeCfg.enabled) AccentEmerald else TextSecondary,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp)
+                                        )
+                                    }
+
+                                    if (homeCfg.enabled) {
+                                        Surface(
+                                            onClick = {
+                                                val nextMode = when (homeCfg.mode) {
+                                                    HomeChannelMode.TOP_N -> HomeChannelMode.ALL
+                                                    HomeChannelMode.ALL -> HomeChannelMode.FAVORITES
+                                                    HomeChannelMode.FAVORITES -> HomeChannelMode.TOP_N
+                                                }
+                                                OrderStore.setHomeListConfig(context, list.id, homeCfg.copy(mode = nextMode))
+                                                homeConfigVersion += 1
+                                            },
+                                            shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                            colors = ClickableSurfaceDefaults.colors(
+                                                containerColor = CardSurface,
+                                                focusedContainerColor = CardFocused,
+                                                contentColor = TextPrimary,
+                                                focusedContentColor = TextPrimary
+                                            ),
+                                            border = ClickableSurfaceDefaults.border(
+                                                focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
+                                            )
+                                        ) {
+                                            val modeLabel = when (homeCfg.mode) {
+                                                HomeChannelMode.TOP_N -> "First N"
+                                                HomeChannelMode.ALL -> "All"
+                                                HomeChannelMode.FAVORITES -> "Favorites"
+                                            }
+                                            Text(
+                                                text = modeLabel,
+                                                color = AccentCyan,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp)
+                                            )
+                                        }
+
+                                        if (homeCfg.mode == HomeChannelMode.TOP_N) {
+                                            Surface(
+                                                onClick = {
+                                                    val steps = listOf(10, 15, 20, 30, 50)
+                                                    val curIdx = steps.indexOf(homeCfg.topN)
+                                                    val nextN = steps[(curIdx + 1) % steps.size]
+                                                    OrderStore.setHomeListConfig(context, list.id, homeCfg.copy(topN = nextN))
+                                                    homeConfigVersion += 1
+                                                },
+                                                shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                                colors = ClickableSurfaceDefaults.colors(
+                                                    containerColor = CardSurface,
+                                                    focusedContainerColor = CardFocused,
+                                                    contentColor = TextPrimary,
+                                                    focusedContentColor = TextPrimary
+                                                ),
+                                                border = ClickableSurfaceDefaults.border(
+                                                    focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
+                                                )
+                                            ) {
+                                                Text(
+                                                    text = "N=${homeCfg.topN}",
+                                                    color = TextPrimary,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
