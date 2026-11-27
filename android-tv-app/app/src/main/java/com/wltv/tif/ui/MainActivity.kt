@@ -200,7 +200,8 @@ class MainActivity : ComponentActivity() {
         if (event.action == KeyEvent.ACTION_DOWN && !showMenuOverlay && hasActiveVideo) {
             if (event.keyCode == KeyEvent.KEYCODE_MENU ||
                 event.keyCode == KeyEvent.KEYCODE_TV_CONTENTS_MENU ||
-                event.keyCode == KeyEvent.KEYCODE_MEDIA_TOP_MENU
+                event.keyCode == KeyEvent.KEYCODE_MEDIA_TOP_MENU ||
+                event.keyCode == KeyEvent.KEYCODE_BACK
             ) {
                 showMenuOverlay = true
                 return true
