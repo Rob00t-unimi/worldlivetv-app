@@ -3,7 +3,9 @@ package com.wltv.tif.sync
 import android.content.Context
 import com.wltv.tif.bridge.WltvChannel
 import com.wltv.tif.bridge.WltvList
+import com.wltv.tif.ui.AppLang
 import org.json.JSONArray
+import java.util.Locale
 
 enum class HomeChannelMode {
     TOP_N,
@@ -25,7 +27,40 @@ object OrderStore {
     private const val KEY_LAST_CHANNEL = "last_channel_key"
     private const val KEY_AUTO_HIDE_BROKEN = "auto_hide_broken"
     private const val KEY_SUBTITLES_ENABLED = "subtitles_enabled"
+    private const val KEY_SUBTITLE_LANG = "subtitle_lang"
+    private const val KEY_APP_LANGUAGE = "app_language"
     private const val KEY_HOME_FAVORITES_ENABLED = "home_favorites_enabled"
+
+    fun getAppLanguage(context: Context): AppLang {
+        val defaultLang = if (Locale.getDefault().language.equals("it", ignoreCase = true)) {
+            AppLang.IT.name
+        } else {
+            AppLang.EN.name
+        }
+        val saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_APP_LANGUAGE, defaultLang)
+        return runCatching { AppLang.valueOf(saved ?: defaultLang) }.getOrDefault(AppLang.EN)
+    }
+
+    fun setAppLanguage(context: Context, lang: AppLang) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_APP_LANGUAGE, lang.name)
+            .apply()
+    }
+
+    fun getSubtitleLanguage(context: Context): String {
+        val defaultSub = if (Locale.getDefault().language.equals("it", ignoreCase = true)) "it" else "auto"
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_SUBTITLE_LANG, defaultSub) ?: defaultSub
+    }
+
+    fun setSubtitleLanguage(context: Context, lang: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SUBTITLE_LANG, lang)
+            .apply()
+    }
 
     fun isSubtitlesEnabled(context: Context): Boolean {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

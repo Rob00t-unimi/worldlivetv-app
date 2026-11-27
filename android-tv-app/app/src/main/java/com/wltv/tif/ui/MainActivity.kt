@@ -86,6 +86,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -179,7 +180,11 @@ class MainActivity : ComponentActivity() {
         pendingDeepLinkKey = intent?.data?.getQueryParameter("key")
 
         player = ExoPlayerBuilder.createFastPlayer(this).also {
-            ExoPlayerBuilder.applySubtitlesEnabled(it, OrderStore.isSubtitlesEnabled(this))
+            ExoPlayerBuilder.applySubtitles(
+                it,
+                OrderStore.isSubtitlesEnabled(this),
+                OrderStore.getSubtitleLanguage(this)
+            )
         }
 
         setContent {
@@ -345,12 +350,15 @@ private fun WltvUnifiedApp(
     var detailChannelFullEpg by remember { mutableStateOf<List<EpgProgram>>(emptyList()) }
     var showSettingsModal by remember { mutableStateOf(false) }
     var autoHideBroken by remember { mutableStateOf(OrderStore.isAutoHideBrokenEnabled(context)) }
+    var appLanguage by remember { mutableStateOf(OrderStore.getAppLanguage(context)) }
+    val s = remember(appLanguage) { appStrings(appLanguage) }
     var subtitlesEnabled by remember { mutableStateOf(OrderStore.isSubtitlesEnabled(context)) }
+    var subtitleLang by remember { mutableStateOf(OrderStore.getSubtitleLanguage(context)) }
     var homeFavoritesEnabled by remember { mutableStateOf(OrderStore.isHomeFavoritesEnabled(context)) }
     var homeConfigVersion by remember { mutableIntStateOf(0) }
 
     var isLoading by remember { mutableStateOf(true) }
-    var statusLabel by remember { mutableStateOf("Loading...") }
+    var statusLabel by remember { mutableStateOf(s.loading) }
     var forceRefreshTrigger by remember { mutableIntStateOf(0) }
     var tuneJob by remember { mutableStateOf<Job?>(null) }
     var scheduledSwitchJob by remember { mutableStateOf<Job?>(null) }
@@ -424,7 +432,7 @@ private fun WltvUnifiedApp(
             if (resolved.error.isNotBlank() || resolved.url.isBlank()) {
                 onSetBuffering(false)
                 markChannelDead(target)
-                Toast.makeText(context, "Unavailable: ${target.name}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, s.unavailableFmt(target.name), Toast.LENGTH_SHORT).show()
                 return@launch
             }
             val source = ExoPlayerBuilder.buildMediaSource(resolved)
@@ -451,13 +459,13 @@ private fun WltvUnifiedApp(
                 FavoritesStore.keyFor(it.channel) == FavoritesStore.keyFor(ch)
             }
             if (idx >= 0) {
-                Toast.makeText(context, "Switching to ${ch.name}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, s.switchingToFmt(ch.name), Toast.LENGTH_SHORT).show()
                 playChannelAt(idx)
             }
         }
         Toast.makeText(
             context,
-            "Auto-switch: ${ch.name} at ${formatTimeFast(prog.startMs)}",
+            s.autoSwitchFmt(ch.name, formatTimeFast(prog.startMs)),
             Toast.LENGTH_SHORT
         ).show()
     }
@@ -466,6 +474,12 @@ private fun WltvUnifiedApp(
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 onSetBuffering(playbackState == Player.STATE_BUFFERING)
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (subtitlesEnabled) {
+                    ExoPlayerBuilder.ensureSubtitleTrackSelected(player, true, subtitleLang)
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -512,7 +526,7 @@ private fun WltvUnifiedApp(
                 }
                 unifiedChannels = filtered
                 isLoading = false
-                statusLabel = "Channels (${filtered.count { enabledListIds.contains(it.listId) }})"
+                statusLabel = s.channelsCountFmt(filtered.count { enabledListIds.contains(it.listId) })
             }
             if (cachedEpg != null) {
                 epgIcons = cachedEpg.icons
@@ -526,7 +540,7 @@ private fun WltvUnifiedApp(
                 return@LaunchedEffect
             }
         } else {
-            statusLabel = "Refreshing lists & EPG..."
+            statusLabel = s.refreshing
         }
 
         scope.launch(Dispatchers.IO) { runCatching { WltvBridge.checkHotfix(context) } }
@@ -569,7 +583,7 @@ private fun WltvUnifiedApp(
             unifiedChannels = finalUnified
             withContext(Dispatchers.IO) { LocalDataCache.saveChannels(context, finalUnified) }
             isLoading = false
-            statusLabel = "Channels (${finalUnified.count { enabledListIds.contains(it.listId) }})"
+            statusLabel = s.channelsCountFmt(finalUnified.count { enabledListIds.contains(it.listId) })
 
             val tvgIds = withContext(Dispatchers.Default) {
                 finalUnified.mapNotNull { it.channel.tvgId.takeIf(String::isNotBlank) }.distinct()
@@ -734,8 +748,17 @@ private fun WltvUnifiedApp(
                 PlayerView(ctx).apply {
                     useController = false
                     keepScreenOn = true
+                    subtitleView?.apply {
+                        setApplyEmbeddedStyles(true)
+                        setApplyEmbeddedFontSizes(true)
+                        setFractionalTextSize(0.055f)
+                        visibility = if (subtitlesEnabled) android.view.View.VISIBLE else android.view.View.GONE
+                    }
                     this.player = player
                 }
+            },
+            update = { pv ->
+                pv.subtitleView?.visibility = if (subtitlesEnabled) android.view.View.VISIBLE else android.view.View.GONE
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -1024,7 +1047,7 @@ private fun WltvUnifiedApp(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         SpecialFeaturePill(
-                            label = "Favorites",
+                            label = s.favorites,
                             sub = "${favorites.size}",
                             icon = Icons.Default.Star,
                             accent = AccentGold,
@@ -1033,12 +1056,12 @@ private fun WltvUnifiedApp(
                             onClick = {
                                 favorites = FavoritesStore.getFavorites(context)
                                 navMode = NavMode.FAVORITES
-                                statusLabel = "Favorites (${favorites.size})"
+                                statusLabel = s.favoritesCountFmt(favorites.size)
                             }
                         )
                         SpecialFeaturePill(
-                            label = if (navMode == NavMode.TV_GUIDE) "Channels" else "TV Guide",
-                            sub = if (navMode == NavMode.TV_GUIDE) "List" else "EPG",
+                            label = if (navMode == NavMode.TV_GUIDE) s.channels else s.tvGuide,
+                            sub = if (navMode == NavMode.TV_GUIDE) s.listShort else "EPG",
                             icon = if (navMode == NavMode.TV_GUIDE) Icons.Default.LiveTv else Icons.Default.CalendarMonth,
                             accent = AccentEmerald,
                             selected = navMode == NavMode.TV_GUIDE,
@@ -1046,10 +1069,10 @@ private fun WltvUnifiedApp(
                             onClick = {
                                 if (navMode == NavMode.TV_GUIDE) {
                                     navMode = NavMode.ALL_LISTS
-                                    statusLabel = "Channels (${activeUnifiedChannels.size})"
+                                    statusLabel = s.channelsCountFmt(activeUnifiedChannels.size)
                                 } else {
                                     navMode = NavMode.TV_GUIDE
-                                    statusLabel = "TV Guide (EPG)"
+                                    statusLabel = s.tvGuideHeader
                                 }
                             }
                         )
@@ -1064,7 +1087,7 @@ private fun WltvUnifiedApp(
 
                     if (movingListId != null || movingChannelKey != null) {
                         Text(
-                            text = "UP/DOWN to move • OK to lock",
+                            text = s.moveHint,
                             color = AccentOrange,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1104,7 +1127,7 @@ private fun WltvUnifiedApp(
                                             scope.launch { tvGuideListState.scrollToItem(targetIdx) }
                                         }
                                     } else {
-                                        statusLabel = "Channels (${activeUnifiedChannels.size})"
+                                        statusLabel = s.channelsCountFmt(activeUnifiedChannels.size)
                                         val sepIdx = uiRows.indexOfFirst {
                                             it is UiRow.Separator && it.listId == list.id
                                         }
@@ -1122,7 +1145,7 @@ private fun WltvUnifiedApp(
                     }
 
                     SidebarListItem(
-                        label = "Settings",
+                        label = s.settings,
                         logoUrl = null,
                         fallbackIcon = Icons.Default.Settings,
                         badgeColor = TextSecondary,
@@ -1169,7 +1192,7 @@ private fun WltvUnifiedApp(
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            placeholder = { Text("Search channel", color = TextSecondary, fontSize = 13.sp) },
+                            placeholder = { Text(s.searchPlaceholder, color = TextSecondary, fontSize = 13.sp) },
                             leadingIcon = {
                                 Icon(
                                     Icons.Default.Search,
@@ -1221,6 +1244,7 @@ private fun WltvUnifiedApp(
                             listState = tvGuideListState,
                             logoFor = ::logoFor,
                             imageLoader = imageLoader,
+                            s = s,
                             onPlay = { globalIdx -> playChannelAt(globalIdx) },
                             onScheduleProgram = { ch, prog -> scheduleAutoSwitch(ch, prog) }
                         )
@@ -1295,6 +1319,7 @@ private fun WltvUnifiedApp(
                                             nowMs = nowMs,
                                             isFavorite = isFav,
                                             isMoving = isMoving,
+                                            s = s,
                                             onPlay = { playChannelAt(row.globalIndex) },
                                             onLongClick = {
                                                 if (navMode == NavMode.ALL_LISTS) {
@@ -1348,7 +1373,7 @@ private fun WltvUnifiedApp(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "${ch.name} — Schedule",
+                                text = s.scheduleTitleFmt(ch.name),
                                 color = AccentCyan,
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold
@@ -1367,12 +1392,12 @@ private fun WltvUnifiedApp(
                                 ),
                                 modifier = Modifier.focusRequester(closeFocus)
                             ) {
-                                Text("Close", color = TextPrimary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                                Text(s.close, color = TextPrimary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                             }
                         }
                         Spacer(modifier = Modifier.height(12.dp))
                         if (detailChannelFullEpg.isEmpty()) {
-                            Text("No schedule available.", color = TextSecondary)
+                            Text(s.noSchedule, color = TextSecondary)
                         } else {
                             val nowMs = System.currentTimeMillis()
                             LazyColumn(
@@ -1402,7 +1427,7 @@ private fun WltvUnifiedApp(
                                     ) {
                                         Column(modifier = Modifier.padding(14.dp)) {
                                             Text(
-                                                text = "${formatTimeFast(p.startMs)} - ${formatTimeFast(p.stopMs)}   ${p.title}${if (isFuture) "  •  OK: Auto-Switch" else ""}",
+                                                text = "${formatTimeFast(p.startMs)} - ${formatTimeFast(p.stopMs)}   ${p.title}${if (isFuture) "  •  ${s.okAutoSwitch}" else ""}",
                                                 color = TextPrimary,
                                                 fontSize = 15.sp,
                                                 fontWeight = FontWeight.SemiBold
@@ -1458,26 +1483,53 @@ private fun WltvUnifiedApp(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Settings, Subtitles & Home Channels",
+                                text = s.settingsTitle,
                                 color = AccentCyan,
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold
                             )
-                            Surface(
-                                onClick = { showSettingsModal = false },
-                                shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
-                                colors = ClickableSurfaceDefaults.colors(
-                                    containerColor = CardSurface,
-                                    focusedContainerColor = CardFocused,
-                                    contentColor = TextPrimary,
-                                    focusedContentColor = TextPrimary
-                                ),
-                                border = ClickableSurfaceDefaults.border(
-                                    focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
-                                ),
-                                modifier = Modifier.focusRequester(closeFocus)
-                            ) {
-                                Text("Done", color = TextPrimary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Surface(
+                                    onClick = {
+                                        val nextLang = if (appLanguage == AppLang.EN) AppLang.IT else AppLang.EN
+                                        appLanguage = nextLang
+                                        OrderStore.setAppLanguage(context, nextLang)
+                                    },
+                                    shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                    colors = ClickableSurfaceDefaults.colors(
+                                        containerColor = CardSelected,
+                                        focusedContainerColor = CardFocused,
+                                        contentColor = TextPrimary,
+                                        focusedContentColor = TextPrimary
+                                    ),
+                                    border = ClickableSurfaceDefaults.border(
+                                        focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
+                                    )
+                                ) {
+                                    Text(
+                                        text = s.languageLabel,
+                                        color = AccentCyan,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                    )
+                                }
+                                Surface(
+                                    onClick = { showSettingsModal = false },
+                                    shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                    colors = ClickableSurfaceDefaults.colors(
+                                        containerColor = CardSurface,
+                                        focusedContainerColor = CardFocused,
+                                        contentColor = TextPrimary,
+                                        focusedContentColor = TextPrimary
+                                    ),
+                                    border = ClickableSurfaceDefaults.border(
+                                        focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
+                                    ),
+                                    modifier = Modifier.focusRequester(closeFocus)
+                                ) {
+                                    Text(s.done, color = TextPrimary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                                }
                             }
                         }
                         Spacer(modifier = Modifier.height(12.dp))
@@ -1514,7 +1566,7 @@ private fun WltvUnifiedApp(
                                         tint = if (autoHideBroken) AccentEmerald else TextSecondary
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text(text = "Auto-hide unavailable", color = TextPrimary, fontSize = 14.sp)
+                                    Text(text = s.autoHideUnavailable, color = TextPrimary, fontSize = 14.sp)
                                 }
                             }
 
@@ -1523,7 +1575,7 @@ private fun WltvUnifiedApp(
                                     val next = !subtitlesEnabled
                                     subtitlesEnabled = next
                                     OrderStore.setSubtitlesEnabled(context, next)
-                                    ExoPlayerBuilder.applySubtitlesEnabled(player, next)
+                                    ExoPlayerBuilder.applySubtitles(player, next, subtitleLang)
                                 },
                                 shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                                 colors = ClickableSurfaceDefaults.colors(
@@ -1546,8 +1598,37 @@ private fun WltvUnifiedApp(
                                         tint = if (subtitlesEnabled) AccentCyan else TextSecondary
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text(text = "Subtitles", color = TextPrimary, fontSize = 14.sp)
+                                    Text(text = s.subtitlesLabel, color = TextPrimary, fontSize = 14.sp)
                                 }
+                            }
+
+                            Surface(
+                                onClick = {
+                                    val langs = listOf("auto", "it", "en", "es", "fr", "de")
+                                    val cur = langs.indexOf(subtitleLang)
+                                    val nextLang = langs[(cur + 1) % langs.size]
+                                    subtitleLang = nextLang
+                                    OrderStore.setSubtitleLanguage(context, nextLang)
+                                    ExoPlayerBuilder.applySubtitles(player, subtitlesEnabled, nextLang)
+                                },
+                                shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                colors = ClickableSurfaceDefaults.colors(
+                                    containerColor = CardSurface,
+                                    focusedContainerColor = CardFocused,
+                                    contentColor = TextPrimary,
+                                    focusedContentColor = TextPrimary
+                                ),
+                                border = ClickableSurfaceDefaults.border(
+                                    focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
+                                )
+                            ) {
+                                Text(
+                                    text = "${s.subtitleLangLabel}: ${subtitleLang.uppercase()}",
+                                    color = AccentCyan,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(12.dp)
+                                )
                             }
 
                             if (hiddenCount > 0) {
@@ -1555,7 +1636,7 @@ private fun WltvUnifiedApp(
                                     onClick = {
                                         ChannelBlacklist.clearAll(context)
                                         hiddenCount = 0
-                                        Toast.makeText(context, "Restored hidden channels (restart app to reload)", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, s.restoredToast, Toast.LENGTH_SHORT).show()
                                     },
                                     shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                                     colors = ClickableSurfaceDefaults.colors(
@@ -1574,7 +1655,7 @@ private fun WltvUnifiedApp(
                                     ) {
                                         Icon(Icons.Default.Restore, contentDescription = null, tint = AccentOrange)
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text(text = "Restore ($hiddenCount)", color = TextPrimary, fontSize = 14.sp)
+                                        Text(text = s.restoreFmt(hiddenCount), color = TextPrimary, fontSize = 14.sp)
                                     }
                                 }
                             }
@@ -1599,7 +1680,7 @@ private fun WltvUnifiedApp(
                                     modifier = Modifier.padding(12.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(text = "Refresh Now", color = AccentCyan, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(text = s.refreshNow, color = AccentCyan, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
@@ -1637,7 +1718,7 @@ private fun WltvUnifiedApp(
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Text(
-                                    text = "Android TV Home Row: All Favorites (${favorites.size})",
+                                    text = s.homeRowFavoritesFmt(favorites.size),
                                     color = AccentGold,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold
@@ -1667,7 +1748,7 @@ private fun WltvUnifiedApp(
                                             if (enabled) next.remove(list.id) else next.add(list.id)
                                             enabledListIds = next
                                             OrderStore.saveEnabledListIds(context, next)
-                                            statusLabel = "Channels (${unifiedChannels.count { next.contains(it.listId) }})"
+                                            statusLabel = s.channelsCountFmt(unifiedChannels.count { next.contains(it.listId) })
                                         },
                                         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                                         colors = ClickableSurfaceDefaults.colors(
@@ -1713,7 +1794,7 @@ private fun WltvUnifiedApp(
                                         )
                                     ) {
                                         Text(
-                                            text = if (homeCfg.enabled) "Home: ON" else "Home: OFF",
+                                            text = if (homeCfg.enabled) s.homeOn else s.homeOff,
                                             color = if (homeCfg.enabled) AccentEmerald else TextSecondary,
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
@@ -1744,9 +1825,9 @@ private fun WltvUnifiedApp(
                                             )
                                         ) {
                                             val modeLabel = when (homeCfg.mode) {
-                                                HomeChannelMode.TOP_N -> "First N"
-                                                HomeChannelMode.ALL -> "All"
-                                                HomeChannelMode.FAVORITES -> "Favorites"
+                                                HomeChannelMode.TOP_N -> s.homeModeTopN
+                                                HomeChannelMode.ALL -> s.homeModeAll
+                                                HomeChannelMode.FAVORITES -> s.homeModeFavorites
                                             }
                                             Text(
                                                 text = modeLabel,
@@ -1974,6 +2055,7 @@ private fun ChannelRowCard(
     nowMs: Long,
     isFavorite: Boolean,
     isMoving: Boolean,
+    s: UiStrings,
     onPlay: () -> Unit,
     onLongClick: () -> Unit,
     onInfo: () -> Unit,
@@ -2092,7 +2174,7 @@ private fun ChannelRowCard(
                     }
                     if (nextProg != null && nextProg.title.isNotBlank()) {
                         Text(
-                            text = "Next (${formatTimeFast(nextProg.startMs)}): ${nextProg.title}",
+                            text = s.nextProgFmt(formatTimeFast(nextProg.startMs), nextProg.title),
                             color = TextSecondary,
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -2170,6 +2252,7 @@ private fun TvGuideTimelineGrid(
     listState: androidx.compose.foundation.lazy.LazyListState,
     logoFor: (WltvChannel) -> String,
     imageLoader: coil.ImageLoader,
+    s: UiStrings,
     onPlay: (Int) -> Unit,
     onScheduleProgram: (WltvChannel, EpgProgram) -> Unit
 ) {
@@ -2247,7 +2330,7 @@ private fun TvGuideTimelineGrid(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Channel",
+                text = s.channelCol,
                 color = TextSecondary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
@@ -2269,7 +2352,7 @@ private fun TvGuideTimelineGrid(
                             .padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Text(
-                            text = if (slotIdx == 0) "Now (${formatTimeFast(slotStart)})" else formatTimeFast(slotStart),
+                            text = if (slotIdx == 0) s.nowSlotFmt(formatTimeFast(slotStart)) else formatTimeFast(slotStart),
                             color = if (slotIdx == 0) AccentCyan else TextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold

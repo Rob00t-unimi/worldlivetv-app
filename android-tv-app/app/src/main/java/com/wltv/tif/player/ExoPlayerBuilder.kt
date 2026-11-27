@@ -6,6 +6,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -108,19 +109,69 @@ object ExoPlayerBuilder {
     }
 
     @OptIn(UnstableApi::class)
-    fun applySubtitlesEnabled(player: ExoPlayer, enabled: Boolean) {
-        val params = player.trackSelectionParameters
+    fun applySubtitles(player: ExoPlayer, enabled: Boolean, preferredLang: String) {
+        val langs = when (preferredLang) {
+            "it" -> arrayOf("it", "ita")
+            "en" -> arrayOf("en", "eng")
+            "es" -> arrayOf("es", "spa")
+            "fr" -> arrayOf("fr", "fre", "fra")
+            "de" -> arrayOf("de", "ger", "deu")
+            else -> arrayOf("it", "ita", "en", "eng")
+        }
+        val builder = player.trackSelectionParameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
-            .apply {
-                if (enabled) {
-                    setPreferredTextLanguages("it", "ita", "en", "eng")
-                } else {
-                    setPreferredTextLanguage(null)
+            .setSelectUndeterminedTextLanguage(enabled)
+            .setIgnoredTextSelectionFlags(0)
+        if (enabled) {
+            builder.setPreferredTextLanguages(*langs)
+        } else {
+            builder.setPreferredTextLanguage(null)
+            builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        }
+        player.trackSelectionParameters = builder.build()
+        if (enabled) {
+            ensureSubtitleTrackSelected(player, true, preferredLang)
+        }
+    }
+
+    /**
+     * Fallback for IPTV/DVB/CEA-608 streams whose subtitle tracks lack language tags
+     * or default selection flags: forces selection of the best available text track.
+     */
+    @OptIn(UnstableApi::class)
+    fun ensureSubtitleTrackSelected(player: ExoPlayer, enabled: Boolean, preferredLang: String) {
+        if (!enabled) return
+        val textGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT && it.isSupported }
+        if (textGroups.isEmpty()) return
+        if (textGroups.any { it.isSelected }) return
+
+        val wantedPrefixes = when (preferredLang) {
+            "it" -> listOf("it")
+            "en" -> listOf("en")
+            "es" -> listOf("es")
+            "fr" -> listOf("fr")
+            "de" -> listOf("de")
+            else -> listOf("it", "en")
+        }
+        var chosenGroup = textGroups.first()
+        var chosenTrack = 0
+        outer@ for (prefix in wantedPrefixes) {
+            for (g in textGroups) {
+                for (i in 0 until g.length) {
+                    val lang = g.getTrackFormat(i).language?.lowercase().orEmpty()
+                    if (g.isTrackSupported(i) && lang.startsWith(prefix)) {
+                        chosenGroup = g
+                        chosenTrack = i
+                        break@outer
+                    }
                 }
             }
+        }
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon()
+            .setOverrideForType(TrackSelectionOverride(chosenGroup.mediaTrackGroup, chosenTrack))
             .build()
-        player.trackSelectionParameters = params
     }
 
     @OptIn(UnstableApi::class)
