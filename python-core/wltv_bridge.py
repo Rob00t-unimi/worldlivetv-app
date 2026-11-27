@@ -258,14 +258,8 @@ def _parse_xmltv_time(ts: str) -> int:
     return int(dt.timestamp() * 1000)
 
 
-def fetch_epg_programs(channel_ids_json: str, max_per_channel: int = 20) -> str:
-    """Downloads wltv.xz EPG and returns programs matching the given tvgId set as JSON."""
-    init()
+def _ensure_epg_cache() -> str:
     from lib import utils
-    wanted = set(json.loads(channel_ids_json))
-    if not wanted:
-        return json.dumps({})
-
     epg_cache = os.path.join(_DATA_DIR, "wltv_epg.xml")
     need_dl = True
     if os.path.isfile(epg_cache):
@@ -279,11 +273,32 @@ def fetch_epg_programs(channel_ids_json: str, max_per_channel: int = 20) -> str:
         xml_bytes = lzma.decompress(resp.content)
         with open(epg_cache, "wb") as f:
             f.write(xml_bytes)
+    return epg_cache
 
+
+def fetch_epg_data(channel_ids_json: str, max_per_channel: int = 10) -> str:
+    """Downloads wltv.xz EPG and returns both channel icons and upcoming programs as JSON."""
+    init()
+    wanted = set(json.loads(channel_ids_json))
+    if not wanted:
+        return json.dumps({"icons": {}, "programs": {}})
+
+    epg_cache = _ensure_epg_cache()
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    icons = {}
     programs = {}
+
     for _, elem in ET.iterparse(epg_cache, events=("end",)):
-        if elem.tag == "programme":
+        if elem.tag == "channel":
+            ch_id = elem.attrib.get("id", "")
+            if ch_id in wanted:
+                icon_el = elem.find("icon")
+                if icon_el is not None:
+                    src = icon_el.attrib.get("src", "")
+                    if src:
+                        icons[ch_id] = src
+            elem.clear()
+        elif elem.tag == "programme":
             ch_id = elem.attrib.get("channel", "")
             if ch_id in wanted:
                 start_ms = _parse_xmltv_time(elem.attrib.get("start", ""))
@@ -300,7 +315,13 @@ def fetch_epg_programs(channel_ids_json: str, max_per_channel: int = 20) -> str:
                             "stopMs": stop_ms,
                         })
             elem.clear()
-    return json.dumps(programs)
+    return json.dumps({"icons": icons, "programs": programs})
+
+
+def fetch_epg_programs(channel_ids_json: str, max_per_channel: int = 20) -> str:
+    """Downloads wltv.xz EPG and returns programs matching the given tvgId set as JSON."""
+    data = json.loads(fetch_epg_data(channel_ids_json, max_per_channel))
+    return json.dumps(data.get("programs", {}))
 
 
 def _parse_extinf(line: str) -> dict:

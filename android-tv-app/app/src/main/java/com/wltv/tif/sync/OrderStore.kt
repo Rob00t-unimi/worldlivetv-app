@@ -1,0 +1,53 @@
+package com.wltv.tif.sync
+
+import android.content.Context
+import com.wltv.tif.bridge.WltvChannel
+import com.wltv.tif.bridge.WltvList
+import org.json.JSONArray
+
+object OrderStore {
+    private const val PREFS_NAME = "wltv_custom_order"
+    private const val KEY_LIST_ORDER = "list_order"
+    private const val KEY_CHANNEL_ORDER = "channel_order"
+
+    fun applyListOrder(context: Context, lists: List<WltvList>): List<WltvList> {
+        val order = loadStringList(context, KEY_LIST_ORDER)
+        if (order.isEmpty()) return lists
+        val rank = order.withIndex().associate { it.value to it.index }
+        return lists.sortedBy { rank[it.id] ?: Int.MAX_VALUE }
+    }
+
+    fun saveListOrder(context: Context, lists: List<WltvList>) {
+        saveStringList(context, KEY_LIST_ORDER, lists.map { it.id })
+    }
+
+    fun applyChannelOrder(context: Context, channels: List<WltvChannel>): List<WltvChannel> {
+        val order = loadStringList(context, KEY_CHANNEL_ORDER)
+        if (order.isEmpty()) return channels
+        val rank = order.withIndex().associate { it.value to it.index }
+        return channels.sortedBy { rank[FavoritesStore.keyFor(it)] ?: Int.MAX_VALUE }
+    }
+
+    fun saveChannelOrder(context: Context, channels: List<WltvChannel>) {
+        saveStringList(context, KEY_CHANNEL_ORDER, channels.map { FavoritesStore.keyFor(it) })
+    }
+
+    private fun loadStringList(context: Context, key: String): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(key, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) add(arr.getString(i))
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveStringList(context: Context, key: String, items: List<String>) {
+        val arr = JSONArray(items)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(key, arr.toString())
+            .apply()
+    }
+}

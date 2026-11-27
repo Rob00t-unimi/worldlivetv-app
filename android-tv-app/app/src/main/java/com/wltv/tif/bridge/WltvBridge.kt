@@ -38,6 +38,11 @@ data class EpgProgram(
     val stopMs: Long
 )
 
+data class EpgBundle(
+    val icons: Map<String, String>,
+    val programs: Map<String, List<EpgProgram>>
+)
+
 data class ResolvedStream(
     val title: String,
     val url: String,
@@ -124,6 +129,54 @@ object WltvBridge {
                 )
             }
         }
+    }
+
+    suspend fun fetchEpgData(
+        context: Context,
+        channelIds: List<String>,
+        maxPerChannel: Int = 10
+    ): EpgBundle = withContext(Dispatchers.IO) {
+        if (channelIds.isEmpty()) return@withContext EpgBundle(emptyMap(), emptyMap())
+        val idsJson = JSONArray(channelIds).toString()
+        val raw = getModule(context).callAttr("fetch_epg_data", idsJson, maxPerChannel).toString()
+        val root = JSONObject(raw)
+
+        val iconsObj = root.optJSONObject("icons")
+        val icons = buildMap {
+            if (iconsObj != null) {
+                val keys = iconsObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    put(k, iconsObj.optString(k))
+                }
+            }
+        }
+
+        val progsObj = root.optJSONObject("programs")
+        val programs = buildMap {
+            if (progsObj != null) {
+                val keys = progsObj.keys()
+                while (keys.hasNext()) {
+                    val chId = keys.next()
+                    val arr = progsObj.getJSONArray(chId)
+                    val list = buildList {
+                        for (i in 0 until arr.length()) {
+                            val p = arr.getJSONObject(i)
+                            add(
+                                EpgProgram(
+                                    title = p.optString("title"),
+                                    desc = p.optString("desc"),
+                                    startMs = p.optLong("startMs"),
+                                    stopMs = p.optLong("stopMs")
+                                )
+                            )
+                        }
+                    }
+                    put(chId, list)
+                }
+            }
+        }
+        EpgBundle(icons, programs)
     }
 
     suspend fun fetchEpgPrograms(
