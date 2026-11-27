@@ -12,6 +12,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,20 +32,21 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.runtime.Composable
@@ -58,8 +60,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -88,6 +97,7 @@ import com.wltv.tif.bridge.WltvList
 import com.wltv.tif.player.ExoPlayerBuilder
 import com.wltv.tif.sync.ChannelBlacklist
 import com.wltv.tif.sync.FavoritesStore
+import com.wltv.tif.sync.LogoCache
 import com.wltv.tif.sync.OrderStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -113,8 +123,7 @@ sealed class UiRow {
 private enum class NavMode {
     ALL_LISTS,
     FAVORITES,
-    TV_GUIDE,
-    SEARCH
+    TV_GUIDE
 }
 
 class MainActivity : ComponentActivity() {
@@ -127,6 +136,8 @@ class MainActivity : ComponentActivity() {
     private var currentPlayingIndex by mutableIntStateOf(-1)
     private var zapSignal by mutableIntStateOf(0)
     private var favToggleSignal by mutableIntStateOf(0)
+    private var modalOpen by mutableStateOf(false)
+    private var movingActive by mutableStateOf(false)
     private var osdJob: Job? = null
 
     @OptIn(UnstableApi::class)
@@ -153,15 +164,15 @@ class MainActivity : ComponentActivity() {
                     currentPlayingIndex = currentPlayingIndex,
                     zapSignal = zapSignal,
                     favToggleSignal = favToggleSignal,
-                    onSetOverlay = { showMenuOverlay = it },
+                    onModalStateChanged = { modalOpen = it },
+                    onMovingStateChanged = { movingActive = it },
                     onSetBuffering = { isBuffering = it },
                     onVideoStarted = { idx ->
                         currentPlayingIndex = idx
                         hasActiveVideo = true
                         showMenuOverlay = false
                         revealOsdTemporarily()
-                    },
-                    onShowOsd = { revealOsdTemporarily() }
+                    }
                 )
             }
         }
@@ -179,13 +190,14 @@ class MainActivity : ComponentActivity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (!showMenuOverlay && hasActiveVideo) {
             when (keyCode) {
+                // Up increases channel number (+1), Down decreases channel number (-1)
                 KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
-                    zapSignal -= 1
+                    zapSignal += 1
                     revealOsdTemporarily()
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
-                    zapSignal += 1
+                    zapSignal -= 1
                     revealOsdTemporarily()
                     return true
                 }
@@ -203,7 +215,7 @@ class MainActivity : ComponentActivity() {
                     return true
                 }
             }
-        } else if (showMenuOverlay && hasActiveVideo && keyCode == KeyEvent.KEYCODE_BACK) {
+        } else if (showMenuOverlay && hasActiveVideo && !modalOpen && !movingActive && keyCode == KeyEvent.KEYCODE_BACK) {
             showMenuOverlay = false
             return true
         }
@@ -234,16 +246,18 @@ private fun WltvUnifiedApp(
     currentPlayingIndex: Int,
     zapSignal: Int,
     favToggleSignal: Int,
-    onSetOverlay: (Boolean) -> Unit,
+    onModalStateChanged: (Boolean) -> Unit,
+    onMovingStateChanged: (Boolean) -> Unit,
     onSetBuffering: (Boolean) -> Unit,
-    onVideoStarted: (Int) -> Unit,
-    onShowOsd: () -> Unit
+    onVideoStarted: (Int) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val imageLoader = remember { LogoCache.getLoader(context) }
 
-    var lists by remember { mutableStateOf<List<WltvList>>(emptyList()) }
+    var allRemoteLists by remember { mutableStateOf<List<WltvList>>(emptyList()) }
+    var enabledListIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var unifiedChannels by remember { mutableStateOf<List<UnifiedChannel>>(emptyList()) }
     var epgIcons by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var epgPrograms by remember { mutableStateOf<Map<String, List<EpgProgram>>>(emptyMap()) }
@@ -251,13 +265,36 @@ private fun WltvUnifiedApp(
     var navMode by remember { mutableStateOf(NavMode.ALL_LISTS) }
     var activeListId by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
-    var editOrderMode by remember { mutableStateOf(false) }
+
+    // Long-press OK reorder state
+    var movingListId by remember { mutableStateOf<String?>(null) }
+    var movingChannelKey by remember { mutableStateOf<String?>(null) }
+
+    // Modals
     var detailChannel by remember { mutableStateOf<WltvChannel?>(null) }
+    var showSettingsModal by remember { mutableStateOf(false) }
+
     var isLoading by remember { mutableStateOf(true) }
     var statusLabel by remember { mutableStateOf("Loading WorldLiveTV...") }
     var tuneJob by remember { mutableStateOf<Job?>(null) }
     var lastHandledZap by remember { mutableIntStateOf(0) }
     var lastHandledFav by remember { mutableIntStateOf(0) }
+
+    val visibleLists = remember(allRemoteLists, enabledListIds) {
+        allRemoteLists.filter { enabledListIds.contains(it.id) }
+    }
+
+    val activeUnifiedChannels = remember(unifiedChannels, enabledListIds) {
+        unifiedChannels.filter { enabledListIds.contains(it.listId) }
+    }
+
+    LaunchedEffect(detailChannel, showSettingsModal) {
+        onModalStateChanged(detailChannel != null || showSettingsModal)
+    }
+
+    LaunchedEffect(movingListId, movingChannelKey) {
+        onMovingStateChanged(movingListId != null || movingChannelKey != null)
+    }
 
     fun markChannelDead(ch: WltvChannel) {
         val key = ChannelBlacklist.keyFor(ch.broadcaster, ch.channel, ch.channelId)
@@ -269,9 +306,9 @@ private fun WltvUnifiedApp(
 
     @OptIn(UnstableApi::class)
     fun playChannelAt(index: Int) {
-        if (unifiedChannels.isEmpty()) return
-        val safeIdx = ((index % unifiedChannels.size) + unifiedChannels.size) % unifiedChannels.size
-        val target = unifiedChannels[safeIdx].channel
+        if (activeUnifiedChannels.isEmpty()) return
+        val safeIdx = ((index % activeUnifiedChannels.size) + activeUnifiedChannels.size) % activeUnifiedChannels.size
+        val target = activeUnifiedChannels[safeIdx].channel
         onVideoStarted(safeIdx)
         onSetBuffering(true)
 
@@ -299,7 +336,6 @@ private fun WltvUnifiedApp(
         }
     }
 
-    // Listen for player state & errors (auto-hide dead streams)
     LaunchedEffect(player) {
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -308,7 +344,7 @@ private fun WltvUnifiedApp(
 
             override fun onPlayerError(error: PlaybackException) {
                 onSetBuffering(false)
-                unifiedChannels.getOrNull(currentPlayingIndex)?.channel?.let { broken ->
+                activeUnifiedChannels.getOrNull(currentPlayingIndex)?.channel?.let { broken ->
                     markChannelDead(broken)
                     Toast.makeText(context, "Removed broken channel: ${broken.name}", Toast.LENGTH_SHORT).show()
                 }
@@ -316,20 +352,18 @@ private fun WltvUnifiedApp(
         })
     }
 
-    // Handle Up/Down zap signals from Activity
     LaunchedEffect(zapSignal) {
-        if (zapSignal != lastHandledZap && unifiedChannels.isNotEmpty()) {
+        if (zapSignal != lastHandledZap && activeUnifiedChannels.isNotEmpty()) {
             val delta = zapSignal - lastHandledZap
             lastHandledZap = zapSignal
             playChannelAt(currentPlayingIndex + delta)
         }
     }
 
-    // Handle Right-button favorite toggle during playback
     LaunchedEffect(favToggleSignal) {
         if (favToggleSignal != lastHandledFav) {
             lastHandledFav = favToggleSignal
-            unifiedChannels.getOrNull(currentPlayingIndex)?.channel?.let { ch ->
+            activeUnifiedChannels.getOrNull(currentPlayingIndex)?.channel?.let { ch ->
                 FavoritesStore.toggleFavorite(context, ch)
                 favorites = FavoritesStore.getFavorites(context)
             }
@@ -343,10 +377,10 @@ private fun WltvUnifiedApp(
         runCatching {
             val rawLists = WltvBridge.getRemoteLists(context)
             val orderedLists = OrderStore.applyListOrder(context, rawLists)
-            lists = orderedLists
-            activeListId = orderedLists.firstOrNull()?.id.orEmpty()
+            allRemoteLists = orderedLists
+            enabledListIds = OrderStore.getEnabledListIds(context, orderedLists)
+            activeListId = orderedLists.firstOrNull { enabledListIds.contains(it.id) }?.id.orEmpty()
 
-            // Fetch all lists in parallel
             val loadedPerList = coroutineScope {
                 orderedLists.map { list ->
                     async {
@@ -367,16 +401,14 @@ private fun WltvUnifiedApp(
                 }
             }
 
-            // Apply custom channel ordering if saved
             val orderedChannels = OrderStore.applyChannelOrder(context, combined.map { it.channel })
             val byKey = combined.associateBy { FavoritesStore.keyFor(it.channel) }
             val finalUnified = orderedChannels.mapNotNull { byKey[FavoritesStore.keyFor(it)] }
 
             unifiedChannels = finalUnified
             isLoading = false
-            statusLabel = "All Channels (${finalUnified.size})"
+            statusLabel = "All Channels (${finalUnified.count { enabledListIds.contains(it.listId) }})"
 
-            // Load EPG icons (fixes DTT logos!) & EPG programs
             val tvgIds = finalUnified.mapNotNull { it.channel.tvgId.takeIf(String::isNotBlank) }.distinct()
             if (tvgIds.isNotEmpty()) {
                 val bundle = runCatching { WltvBridge.fetchEpgData(context, tvgIds, 8) }.getOrNull()
@@ -391,12 +423,22 @@ private fun WltvUnifiedApp(
         }
     }
 
-    // Build UI rows (with list separators for ALL_LISTS)
-    val uiRows = remember(unifiedChannels, navMode, favorites, searchQuery) {
+    // Build UI rows respecting enabled lists + search filter
+    val uiRows = remember(activeUnifiedChannels, navMode, favorites, searchQuery, epgPrograms) {
+        val q = searchQuery.trim().lowercase()
         when (navMode) {
             NavMode.ALL_LISTS -> {
                 val rows = ArrayList<UiRow>()
-                val grouped = unifiedChannels.withIndex().groupBy { it.value.listId }
+                val filtered = if (q.isEmpty()) {
+                    activeUnifiedChannels.withIndex().toList()
+                } else {
+                    activeUnifiedChannels.withIndex().filter {
+                        it.value.channel.name.lowercase().contains(q) ||
+                            it.value.channel.group.lowercase().contains(q) ||
+                            it.value.listName.lowercase().contains(q)
+                    }
+                }
+                val grouped = filtered.groupBy { it.value.listId }
                 for ((listId, items) in grouped) {
                     val listName = items.firstOrNull()?.value?.listName ?: listId
                     rows.add(UiRow.Separator(listId, listName, items.size))
@@ -407,27 +449,27 @@ private fun WltvUnifiedApp(
                 rows
             }
             NavMode.FAVORITES -> {
-                favorites.mapIndexed { idx, fav ->
-                    val globalIdx = unifiedChannels.indexOfFirst {
-                        FavoritesStore.keyFor(it.channel) == FavoritesStore.keyFor(fav)
-                    }.takeIf { it >= 0 } ?: idx
-                    UiRow.ChannelItem(UnifiedChannel("fav", "Favorites", fav), globalIdx)
-                }
+                favorites
+                    .filter {
+                        q.isEmpty() ||
+                            it.name.lowercase().contains(q) ||
+                            it.group.lowercase().contains(q)
+                    }
+                    .mapIndexed { idx, fav ->
+                        val globalIdx = activeUnifiedChannels.indexOfFirst {
+                            FavoritesStore.keyFor(it.channel) == FavoritesStore.keyFor(fav)
+                        }.takeIf { it >= 0 } ?: idx
+                        UiRow.ChannelItem(UnifiedChannel("fav", "Favorites", fav), globalIdx)
+                    }
             }
-            NavMode.SEARCH -> {
-                val q = searchQuery.trim().lowercase()
-                unifiedChannels.withIndex()
+            NavMode.TV_GUIDE -> {
+                activeUnifiedChannels.withIndex()
+                    .filter { epgPrograms[it.value.channel.tvgId]?.isNotEmpty() == true }
                     .filter {
                         q.isEmpty() ||
                             it.value.channel.name.lowercase().contains(q) ||
-                            it.value.channel.group.lowercase().contains(q) ||
                             it.value.listName.lowercase().contains(q)
                     }
-                    .map { UiRow.ChannelItem(it.value, it.index) }
-            }
-            NavMode.TV_GUIDE -> {
-                unifiedChannels.withIndex()
-                    .filter { epgPrograms[it.value.channel.tvgId]?.isNotEmpty() == true }
                     .map { UiRow.ChannelItem(it.value, it.index) }
             }
         }
@@ -442,11 +484,12 @@ private fun WltvUnifiedApp(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // LAYER 1: Fullscreen Live Video Player
+        // LAYER 1: Fullscreen Live Video Player (keepScreenOn enabled)
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     useController = false
+                    keepScreenOn = true
                     this.player = player
                 }
             },
@@ -461,7 +504,7 @@ private fun WltvUnifiedApp(
         }
 
         // Bottom OSD when menu overlay is hidden
-        val playingItem = unifiedChannels.getOrNull(currentPlayingIndex)
+        val playingItem = activeUnifiedChannels.getOrNull(currentPlayingIndex)
         AnimatedVisibility(
             visible = !showMenuOverlay && showOsd && playingItem != null,
             enter = fadeIn(),
@@ -488,7 +531,8 @@ private fun WltvUnifiedApp(
                 ) {
                     if (logo.isNotBlank()) {
                         AsyncImage(
-                            model = logo,
+                            model = LogoCache.lowResRequest(context, logo),
+                            imageLoader = imageLoader,
                             contentDescription = ch.name,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
@@ -508,12 +552,13 @@ private fun WltvUnifiedApp(
                         )
                         if (cur != null && cur.title.isNotBlank()) {
                             Text(
-                                text = "${formatTime(cur.startMs)}-${formatTime(cur.stopMs)}  ${cur.title}",
+                                text = cur.title,
                                 color = Color(0xFF4FC3F7),
                                 fontSize = 15.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            ProgramTimeProgressRow(cur, nowMs)
                             if (cur.desc.isNotBlank()) {
                                 Text(
                                     text = cur.desc,
@@ -525,7 +570,7 @@ private fun WltvUnifiedApp(
                             }
                         }
                         Text(
-                            text = "UP/DOWN: Zap All  •  BACK/LEFT: Channels  •  RIGHT: Favorite",
+                            text = "UP/DOWN: Zap  •  BACK/LEFT: Channels  •  RIGHT: Favorite",
                             color = Color(0xFF8B949E),
                             fontSize = 11.sp,
                             modifier = Modifier.padding(top = 4.dp)
@@ -541,7 +586,7 @@ private fun WltvUnifiedApp(
             }
         }
 
-        // LAYER 2: Semi-transparent TV Menu Overlay (video keeps playing underneath!)
+        // LAYER 2: Semi-transparent TV Menu Overlay (video keeps playing underneath)
         AnimatedVisibility(
             visible = showMenuOverlay,
             enter = fadeIn(),
@@ -552,6 +597,74 @@ private fun WltvUnifiedApp(
                     .fillMaxSize()
                     .background(if (hasActiveVideo) Color(0xC80D1117) else Color(0xFF0D1117))
                     .padding(20.dp)
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+
+                        // Intercept D-pad when moving a list via long-press OK
+                        val mListId = movingListId
+                        if (mListId != null) {
+                            val idx = allRemoteLists.indexOfFirst { it.id == mListId }
+                            when (ev.key) {
+                                Key.DirectionUp -> {
+                                    if (idx > 0) {
+                                        val mutable = allRemoteLists.toMutableList()
+                                        mutable.add(idx - 1, mutable.removeAt(idx))
+                                        allRemoteLists = mutable
+                                        OrderStore.saveListOrder(context, mutable)
+                                    }
+                                    return@onPreviewKeyEvent true
+                                }
+                                Key.DirectionDown -> {
+                                    if (idx in 0 until allRemoteLists.lastIndex) {
+                                        val mutable = allRemoteLists.toMutableList()
+                                        mutable.add(idx + 1, mutable.removeAt(idx))
+                                        allRemoteLists = mutable
+                                        OrderStore.saveListOrder(context, mutable)
+                                    }
+                                    return@onPreviewKeyEvent true
+                                }
+                                Key.DirectionCenter, Key.Enter, Key.Back -> {
+                                    movingListId = null
+                                    return@onPreviewKeyEvent true
+                                }
+                                else -> return@onPreviewKeyEvent true
+                            }
+                        }
+
+                        // Intercept D-pad when moving a channel via long-press OK
+                        val mChKey = movingChannelKey
+                        if (mChKey != null) {
+                            val idx = unifiedChannels.indexOfFirst {
+                                FavoritesStore.keyFor(it.channel) == mChKey
+                            }
+                            when (ev.key) {
+                                Key.DirectionUp -> {
+                                    if (idx > 0) {
+                                        val mutable = unifiedChannels.toMutableList()
+                                        mutable.add(idx - 1, mutable.removeAt(idx))
+                                        unifiedChannels = mutable
+                                        OrderStore.saveChannelOrder(context, mutable.map { it.channel })
+                                    }
+                                    return@onPreviewKeyEvent true
+                                }
+                                Key.DirectionDown -> {
+                                    if (idx in 0 until unifiedChannels.lastIndex) {
+                                        val mutable = unifiedChannels.toMutableList()
+                                        mutable.add(idx + 1, mutable.removeAt(idx))
+                                        unifiedChannels = mutable
+                                        OrderStore.saveChannelOrder(context, mutable.map { it.channel })
+                                    }
+                                    return@onPreviewKeyEvent true
+                                }
+                                Key.DirectionCenter, Key.Enter, Key.Back -> {
+                                    movingChannelKey = null
+                                    return@onPreviewKeyEvent true
+                                }
+                                else -> return@onPreviewKeyEvent true
+                            }
+                        }
+                        false
+                    }
             ) {
                 // LEFT SIDEBAR
                 Column(
@@ -559,76 +672,47 @@ private fun WltvUnifiedApp(
                         .width(260.dp)
                         .fillMaxHeight()
                         .padding(end = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Text(
+                        text = "WorldLiveTV",
+                        color = Color(0xFF4FC3F7),
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+
+                    // Visually distinct Favorites & TV Guide quick-pills
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFF1F3A52)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.LiveTv,
-                                contentDescription = null,
-                                tint = Color(0xFF4FC3F7),
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "WorldLiveTV",
-                            color = Color(0xFF4FC3F7),
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold
+                        SpecialFeaturePill(
+                            label = "Favorites",
+                            sub = "${favorites.size}",
+                            icon = Icons.Default.Star,
+                            accent = Color(0xFFFFD54F),
+                            selected = navMode == NavMode.FAVORITES,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                favorites = FavoritesStore.getFavorites(context)
+                                navMode = NavMode.FAVORITES
+                                statusLabel = "Favorites (${favorites.size})"
+                            }
+                        )
+                        SpecialFeaturePill(
+                            label = "TV Guide",
+                            sub = "EPG",
+                            icon = Icons.Default.CalendarMonth,
+                            accent = Color(0xFF81C784),
+                            selected = navMode == NavMode.TV_GUIDE,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                navMode = NavMode.TV_GUIDE
+                                statusLabel = "TV Guide (EPG)"
+                            }
                         )
                     }
-
-                    SidebarItem(
-                        label = "Favorites (${favorites.size})",
-                        icon = Icons.Default.Star,
-                        badgeColor = Color(0xFFFFD54F),
-                        selected = navMode == NavMode.FAVORITES,
-                        onClick = {
-                            favorites = FavoritesStore.getFavorites(context)
-                            navMode = NavMode.FAVORITES
-                            statusLabel = "Favorites (${favorites.size})"
-                        }
-                    )
-
-                    SidebarItem(
-                        label = "TV Guide (EPG)",
-                        icon = Icons.Default.CalendarMonth,
-                        badgeColor = Color(0xFF81C784),
-                        selected = navMode == NavMode.TV_GUIDE,
-                        onClick = {
-                            navMode = NavMode.TV_GUIDE
-                            statusLabel = "TV Guide (EPG)"
-                        }
-                    )
-
-                    SidebarItem(
-                        label = "Search All Lists",
-                        icon = Icons.Default.Search,
-                        badgeColor = Color(0xFF4FC3F7),
-                        selected = navMode == NavMode.SEARCH,
-                        onClick = {
-                            navMode = NavMode.SEARCH
-                            statusLabel = "Search across ${unifiedChannels.size} channels"
-                        }
-                    )
-
-                    SidebarItem(
-                        label = if (editOrderMode) "Done Reordering" else "Reorder Lists / Channels",
-                        icon = Icons.Default.SwapVert,
-                        badgeColor = if (editOrderMode) Color(0xFFFF8A65) else Color(0xFF9BA3AF),
-                        selected = editOrderMode,
-                        onClick = { editOrderMode = !editOrderMode }
-                    )
 
                     Box(
                         modifier = Modifier
@@ -637,88 +721,111 @@ private fun WltvUnifiedApp(
                             .background(Color(0xFF2B313B))
                     )
 
-                    // LISTS WITH NAME + ICON/LOGO (acting as section jumpers into the unified list)
+                    if (movingListId != null || movingChannelKey != null) {
+                        Text(
+                            text = "Move mode: UP/DOWN to move, OK to lock",
+                            color = Color(0xFFFFB74D),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                    }
+
+                    // LISTS WITH NAME + REAL/FALLBACK LOGO (long-press OK to reorder)
                     LazyColumn(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        itemsIndexed(lists) { idx, list ->
+                        itemsIndexed(visibleLists) { _, list ->
                             val (icon, color) = listBadgeFor(list.id)
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Box(modifier = Modifier.weight(1f)) {
-                                    SidebarItem(
-                                        label = list.name,
-                                        icon = icon,
-                                        badgeColor = color,
-                                        selected = navMode == NavMode.ALL_LISTS && activeListId == list.id,
-                                        onClick = {
-                                            navMode = NavMode.ALL_LISTS
-                                            activeListId = list.id
-                                            statusLabel = "All Channels (${unifiedChannels.size})"
-                                            val sepIdx = uiRows.indexOfFirst {
-                                                it is UiRow.Separator && it.listId == list.id
-                                            }
-                                            if (sepIdx >= 0) {
-                                                scope.launch { listState.scrollToItem(sepIdx) }
-                                            }
-                                        }
-                                    )
-                                }
-                                if (editOrderMode) {
-                                    SmallIconBtn(Icons.Default.ArrowUpward) {
-                                        if (idx > 0) {
-                                            val mutable = lists.toMutableList()
-                                            mutable.add(idx - 1, mutable.removeAt(idx))
-                                            lists = mutable
-                                            OrderStore.saveListOrder(context, mutable)
-                                        }
+                            val logoUrl = LogoCache.listLogoUrl(list.id, list.name)
+                            val isMoving = movingListId == list.id
+                            SidebarListItem(
+                                label = list.name,
+                                logoUrl = logoUrl,
+                                fallbackIcon = icon,
+                                badgeColor = color,
+                                imageLoader = imageLoader,
+                                selected = navMode == NavMode.ALL_LISTS && activeListId == list.id,
+                                isMoving = isMoving,
+                                onClick = {
+                                    navMode = NavMode.ALL_LISTS
+                                    activeListId = list.id
+                                    statusLabel = "All Channels (${activeUnifiedChannels.size})"
+                                    val sepIdx = uiRows.indexOfFirst {
+                                        it is UiRow.Separator && it.listId == list.id
                                     }
-                                    SmallIconBtn(Icons.Default.ArrowDownward) {
-                                        if (idx < lists.lastIndex) {
-                                            val mutable = lists.toMutableList()
-                                            mutable.add(idx + 1, mutable.removeAt(idx))
-                                            lists = mutable
-                                            OrderStore.saveListOrder(context, mutable)
-                                        }
+                                    if (sepIdx >= 0) {
+                                        scope.launch { listState.scrollToItem(sepIdx) }
                                     }
+                                },
+                                onLongClick = {
+                                    movingChannelKey = null
+                                    movingListId = list.id
                                 }
-                            }
+                            )
                         }
                     }
+
+                    // Settings button to toggle visible lists
+                    SidebarListItem(
+                        label = "Settings (Lists)",
+                        logoUrl = null,
+                        fallbackIcon = Icons.Default.Settings,
+                        badgeColor = Color(0xFF9BA3AF),
+                        imageLoader = imageLoader,
+                        selected = false,
+                        isMoving = false,
+                        onClick = { showSettingsModal = true },
+                        onLongClick = {}
+                    )
                 }
 
-                // RIGHT CONTENT AREA
+                // RIGHT CONTENT AREA (with Search Channel bar at the top)
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
                 ) {
-                    Text(
-                        text = statusLabel,
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(bottom = 10.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = statusLabel,
+                            color = Color.White,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
 
-                    if (navMode == NavMode.SEARCH) {
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            placeholder = { Text("Search across all lists...", color = Color.Gray) },
+                            placeholder = { Text("Search channel", color = Color.Gray, fontSize = 13.sp) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.Search,
+                                    contentDescription = null,
+                                    tint = Color(0xFF4FC3F7),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = Color.White,
                                 unfocusedTextColor = Color.White,
                                 focusedBorderColor = Color(0xFF4FC3F7),
-                                unfocusedBorderColor = Color(0xFF30363D)
+                                unfocusedBorderColor = Color(0xFF30363D),
+                                focusedContainerColor = Color(0xCC161B22),
+                                unfocusedContainerColor = Color(0xCC161B22)
                             ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 10.dp)
+                            modifier = Modifier.width(260.dp)
                         )
                     }
 
@@ -737,18 +844,29 @@ private fun WltvUnifiedApp(
                                 when (row) {
                                     is UiRow.Separator -> {
                                         val (icon, color) = listBadgeFor(row.listId)
+                                        val logoUrl = LogoCache.listLogoUrl(row.listId, row.title)
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(top = 12.dp, bottom = 4.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Icon(
-                                                imageVector = icon,
-                                                contentDescription = null,
-                                                tint = color,
-                                                modifier = Modifier.size(18.dp)
-                                            )
+                                            if (logoUrl != null) {
+                                                AsyncImage(
+                                                    model = LogoCache.lowResRequest(context, logoUrl),
+                                                    imageLoader = imageLoader,
+                                                    contentDescription = row.title,
+                                                    contentScale = ContentScale.Fit,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = icon,
+                                                    contentDescription = null,
+                                                    tint = color,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Text(
                                                 text = "${row.title} (${row.count})",
@@ -767,38 +885,29 @@ private fun WltvUnifiedApp(
                                     }
                                     is UiRow.ChannelItem -> {
                                         val ch = row.item.channel
-                                        val isFav = favorites.any { FavoritesStore.keyFor(it) == FavoritesStore.keyFor(ch) }
+                                        val chKey = FavoritesStore.keyFor(ch)
+                                        val isFav = favorites.any { FavoritesStore.keyFor(it) == chKey }
                                         val progs = epgPrograms[ch.tvgId].orEmpty()
+                                        val isMoving = movingChannelKey == chKey
                                         ChannelRowCard(
                                             channel = ch,
                                             logoUrl = logoFor(ch),
+                                            imageLoader = imageLoader,
                                             programs = progs,
                                             isTvGuideMode = navMode == NavMode.TV_GUIDE,
                                             isFavorite = isFav,
-                                            editOrderMode = editOrderMode && navMode == NavMode.ALL_LISTS,
+                                            isMoving = isMoving,
                                             onPlay = { playChannelAt(row.globalIndex) },
+                                            onLongClick = {
+                                                if (navMode == NavMode.ALL_LISTS) {
+                                                    movingListId = null
+                                                    movingChannelKey = chKey
+                                                }
+                                            },
                                             onInfo = { detailChannel = ch },
                                             onToggleFavorite = {
                                                 FavoritesStore.toggleFavorite(context, ch)
                                                 favorites = FavoritesStore.getFavorites(context)
-                                            },
-                                            onMoveUp = {
-                                                val idx = row.globalIndex
-                                                if (idx > 0) {
-                                                    val mutable = unifiedChannels.toMutableList()
-                                                    mutable.add(idx - 1, mutable.removeAt(idx))
-                                                    unifiedChannels = mutable
-                                                    OrderStore.saveChannelOrder(context, mutable.map { it.channel })
-                                                }
-                                            },
-                                            onMoveDown = {
-                                                val idx = row.globalIndex
-                                                if (idx < unifiedChannels.lastIndex) {
-                                                    val mutable = unifiedChannels.toMutableList()
-                                                    mutable.add(idx + 1, mutable.removeAt(idx))
-                                                    unifiedChannels = mutable
-                                                    OrderStore.saveChannelOrder(context, mutable.map { it.channel })
-                                                }
                                             }
                                         )
                                     }
@@ -810,13 +919,25 @@ private fun WltvUnifiedApp(
             }
         }
 
-        // LAYER 3: Detailed EPG / Program Description Modal
+        // LAYER 3A: Detailed EPG / Program Description Modal (focus & keys trapped inside!)
         detailChannel?.let { ch ->
+            val closeFocus = remember { FocusRequester() }
+            LaunchedEffect(ch) {
+                runCatching { closeFocus.requestFocus() }
+            }
             val progs = epgPrograms[ch.tvgId].orEmpty()
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xCC000000))
+                    .background(Color(0xDD000000))
+                    .focusable()
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type == KeyEventType.KeyDown && ev.key == Key.Back) {
+                            detailChannel = null
+                            return@onPreviewKeyEvent true
+                        }
+                        false
+                    }
                     .padding(48.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -848,7 +969,8 @@ private fun WltvUnifiedApp(
                             ),
                             border = ClickableSurfaceDefaults.border(
                                 focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
-                            )
+                            ),
+                            modifier = Modifier.focusRequester(closeFocus)
                         ) {
                             Text("Close", modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                         }
@@ -890,6 +1012,139 @@ private fun WltvUnifiedApp(
                 }
             }
         }
+
+        // LAYER 3B: Settings Modal (Choose which lists appear in sidebar & unified list)
+        if (showSettingsModal) {
+            val closeFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                runCatching { closeFocus.requestFocus() }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xDD000000))
+                    .focusable()
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type == KeyEventType.KeyDown && ev.key == Key.Back) {
+                            showSettingsModal = false
+                            return@onPreviewKeyEvent true
+                        }
+                        false
+                    }
+                    .padding(48.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth(0.65f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF161B22))
+                        .padding(24.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Visible Lists",
+                            color = Color(0xFF4FC3F7),
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Surface(
+                            onClick = { showSettingsModal = false },
+                            shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                            colors = ClickableSurfaceDefaults.colors(
+                                containerColor = Color(0xFF212936),
+                                focusedContainerColor = Color(0xFF284B6E),
+                                contentColor = Color.White
+                            ),
+                            border = ClickableSurfaceDefaults.border(
+                                focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+                            ),
+                            modifier = Modifier.focusRequester(closeFocus)
+                        ) {
+                            Text("Done", modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    LazyColumn(
+                        modifier = Modifier.height(340.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        itemsIndexed(allRemoteLists) { _, list ->
+                            val enabled = enabledListIds.contains(list.id)
+                            Surface(
+                                onClick = {
+                                    val next = enabledListIds.toMutableSet()
+                                    if (enabled) next.remove(list.id) else next.add(list.id)
+                                    enabledListIds = next
+                                    OrderStore.saveEnabledListIds(context, next)
+                                    statusLabel = "All Channels (${unifiedChannels.count { next.contains(it.listId) }})"
+                                },
+                                shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                colors = ClickableSurfaceDefaults.colors(
+                                    containerColor = Color(0xFF0E1117),
+                                    focusedContainerColor = Color(0xFF212936),
+                                    contentColor = Color.White
+                                ),
+                                border = ClickableSurfaceDefaults.border(
+                                    focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = if (enabled) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                        contentDescription = null,
+                                        tint = if (enabled) Color(0xFF4FC3F7) else Color.Gray
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Text(text = list.name, fontSize = 16.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProgramTimeProgressRow(prog: EpgProgram, nowMs: Long) {
+    val duration = (prog.stopMs - prog.startMs).coerceAtLeast(1L)
+    val progress = ((nowMs - prog.startMs).toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = formatTime(prog.startMs),
+            color = Color(0xFF8B949E),
+            fontSize = 11.sp
+        )
+        LinearProgressIndicator(
+            progress = { progress },
+            color = Color(0xFF4FC3F7),
+            trackColor = Color(0xFF30363D),
+            modifier = Modifier
+                .weight(1f)
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+        )
+        Text(
+            text = formatTime(prog.stopMs),
+            color = Color(0xFF8B949E),
+            fontSize = 11.sp
+        )
     }
 }
 
@@ -908,24 +1163,72 @@ private fun listBadgeFor(listId: String): Pair<ImageVector, Color> {
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun SidebarItem(
+private fun SpecialFeaturePill(
     label: String,
+    sub: String,
     icon: ImageVector,
-    badgeColor: Color,
+    accent: Color,
     selected: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Surface(
         onClick = onClick,
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = if (selected) accent.copy(alpha = 0.25f) else Color(0xCC1C2430),
+            focusedContainerColor = accent.copy(alpha = 0.35f),
+            contentColor = Color.White
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, accent.copy(alpha = 0.45f)), shape = RoundedCornerShape(10.dp)),
+            focusedBorder = Border(BorderStroke(2.dp, accent), shape = RoundedCornerShape(10.dp))
+        ),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(imageVector = icon, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(text = sub, fontSize = 10.sp, color = accent)
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun SidebarListItem(
+    label: String,
+    logoUrl: String?,
+    fallbackIcon: ImageVector,
+    badgeColor: Color,
+    imageLoader: coil.ImageLoader,
+    selected: Boolean,
+    isMoving: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val borderColor = if (isMoving) Color(0xFFFFB74D) else Color(0xFF4FC3F7)
+    Surface(
+        onClick = onClick,
+        onLongClick = onLongClick,
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) Color(0xFF1F3A52) else Color(0xCC161B22),
+            containerColor = when {
+                isMoving -> Color(0xFF4A3219)
+                selected -> Color(0xFF1F3A52)
+                else -> Color(0xCC161B22)
+            },
             focusedContainerColor = Color(0xFF284B6E),
             contentColor = Color.White,
             focusedContentColor = Color.White
         ),
         border = ClickableSurfaceDefaults.border(
-            focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+            border = if (isMoving) Border(BorderStroke(2.dp, Color(0xFFFFB74D)), shape = RoundedCornerShape(8.dp)) else Border.None,
+            focusedBorder = Border(BorderStroke(2.dp, borderColor), shape = RoundedCornerShape(8.dp))
         ),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -940,12 +1243,22 @@ private fun SidebarItem(
                     .background(badgeColor.copy(alpha = 0.18f)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = badgeColor,
-                    modifier = Modifier.size(15.dp)
-                )
+                if (logoUrl != null) {
+                    AsyncImage(
+                        model = LogoCache.lowResRequest(LocalContext.current, logoUrl),
+                        imageLoader = imageLoader,
+                        contentDescription = label,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(18.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = fallbackIcon,
+                        contentDescription = null,
+                        tint = badgeColor,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
             }
             Spacer(modifier = Modifier.width(10.dp))
             Text(
@@ -960,43 +1273,23 @@ private fun SidebarItem(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun SmallIconBtn(icon: ImageVector, onClick: () -> Unit) {
-    Surface(
-        onClick = onClick,
-        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
-        colors = ClickableSurfaceDefaults.colors(
-            containerColor = Color(0xCC161B22),
-            focusedContainerColor = Color(0xFF284B6E),
-            contentColor = Color.White
-        ),
-        border = ClickableSurfaceDefaults.border(
-            focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
-        )
-    ) {
-        Box(modifier = Modifier.padding(10.dp), contentAlignment = Alignment.Center) {
-            Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(16.dp))
-        }
-    }
-}
-
-@OptIn(ExperimentalTvMaterial3Api::class)
-@Composable
 private fun ChannelRowCard(
     channel: WltvChannel,
     logoUrl: String,
+    imageLoader: coil.ImageLoader,
     programs: List<EpgProgram>,
     isTvGuideMode: Boolean,
     isFavorite: Boolean,
-    editOrderMode: Boolean,
+    isMoving: Boolean,
     onPlay: () -> Unit,
+    onLongClick: () -> Unit,
     onInfo: () -> Unit,
-    onToggleFavorite: () -> Unit,
-    onMoveUp: () -> Unit,
-    onMoveDown: () -> Unit
+    onToggleFavorite: () -> Unit
 ) {
     val nowMs = System.currentTimeMillis()
     val currentProg = programs.firstOrNull { nowMs in it.startMs..it.stopMs } ?: programs.firstOrNull()
     val nextProg = programs.firstOrNull { it.startMs > (currentProg?.startMs ?: nowMs) }
+    val borderColor = if (isMoving) Color(0xFFFFB74D) else Color(0xFF4FC3F7)
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1005,15 +1298,17 @@ private fun ChannelRowCard(
     ) {
         Surface(
             onClick = onPlay,
+            onLongClick = onLongClick,
             shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
             colors = ClickableSurfaceDefaults.colors(
-                containerColor = Color(0xCC161B22),
+                containerColor = if (isMoving) Color(0xFF4A3219) else Color(0xCC161B22),
                 focusedContainerColor = Color(0xFF212936),
                 contentColor = Color.White,
                 focusedContentColor = Color.White
             ),
             border = ClickableSurfaceDefaults.border(
-                focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(10.dp))
+                border = if (isMoving) Border(BorderStroke(2.dp, Color(0xFFFFB74D)), shape = RoundedCornerShape(10.dp)) else Border.None,
+                focusedBorder = Border(BorderStroke(2.dp, borderColor), shape = RoundedCornerShape(10.dp))
             ),
             modifier = Modifier.weight(1f)
         ) {
@@ -1023,7 +1318,8 @@ private fun ChannelRowCard(
             ) {
                 if (logoUrl.isNotBlank()) {
                     AsyncImage(
-                        model = logoUrl,
+                        model = LogoCache.lowResRequest(LocalContext.current, logoUrl),
+                        imageLoader = imageLoader,
                         contentDescription = channel.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
@@ -1077,12 +1373,13 @@ private fun ChannelRowCard(
 
                     if (currentProg != null && currentProg.title.isNotBlank()) {
                         Text(
-                            text = "Now (${formatTime(currentProg.startMs)}-${formatTime(currentProg.stopMs)}): ${currentProg.title}",
+                            text = "Now: ${currentProg.title}",
                             color = Color(0xFFC9D1D9),
                             fontSize = 13.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        ProgramTimeProgressRow(currentProg, nowMs)
                         if (currentProg.desc.isNotBlank()) {
                             Text(
                                 text = currentProg.desc,
@@ -1106,7 +1403,22 @@ private fun ChannelRowCard(
             }
         }
 
-        SmallIconBtn(Icons.Default.Info, onClick = onInfo)
+        Surface(
+            onClick = onInfo,
+            shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
+            colors = ClickableSurfaceDefaults.colors(
+                containerColor = Color(0xCC161B22),
+                focusedContainerColor = Color(0xFF284B6E),
+                contentColor = Color.White
+            ),
+            border = ClickableSurfaceDefaults.border(
+                focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(10.dp))
+            )
+        ) {
+            Box(modifier = Modifier.padding(12.dp), contentAlignment = Alignment.Center) {
+                Icon(Icons.Default.Info, contentDescription = "Info", modifier = Modifier.size(20.dp))
+            }
+        }
 
         Surface(
             onClick = onToggleFavorite,
@@ -1128,11 +1440,6 @@ private fun ChannelRowCard(
                     modifier = Modifier.size(20.dp)
                 )
             }
-        }
-
-        if (editOrderMode) {
-            SmallIconBtn(Icons.Default.ArrowUpward, onClick = onMoveUp)
-            SmallIconBtn(Icons.Default.ArrowDownward, onClick = onMoveDown)
         }
     }
 }

@@ -9,6 +9,7 @@ object OrderStore {
     private const val PREFS_NAME = "wltv_custom_order"
     private const val KEY_LIST_ORDER = "list_order"
     private const val KEY_CHANNEL_ORDER = "channel_order"
+    private const val KEY_ENABLED_LISTS = "enabled_lists"
 
     fun applyListOrder(context: Context, lists: List<WltvList>): List<WltvList> {
         val order = loadStringList(context, KEY_LIST_ORDER)
@@ -19,6 +20,19 @@ object OrderStore {
 
     fun saveListOrder(context: Context, lists: List<WltvList>) {
         saveStringList(context, KEY_LIST_ORDER, lists.map { it.id })
+    }
+
+    fun getEnabledListIds(context: Context, allLists: List<WltvList>): Set<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = prefs.getStringSet(KEY_ENABLED_LISTS, null)
+        return saved ?: allLists.map { it.id }.toSet()
+    }
+
+    fun saveEnabledListIds(context: Context, ids: Set<String>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet(KEY_ENABLED_LISTS, ids)
+            .apply()
     }
 
     fun applyChannelOrder(context: Context, channels: List<WltvChannel>): List<WltvChannel> {

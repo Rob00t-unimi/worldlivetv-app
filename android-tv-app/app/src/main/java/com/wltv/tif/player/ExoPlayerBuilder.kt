@@ -103,6 +103,7 @@ object ExoPlayerBuilder {
         return ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
             .setTrackSelector(trackSelector)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
     }
 
