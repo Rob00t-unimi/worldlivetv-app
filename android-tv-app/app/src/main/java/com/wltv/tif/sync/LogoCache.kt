@@ -45,13 +45,14 @@ object LogoCache {
 
     fun listLogoUrl(listId: String, listName: String): String? {
         val key = "${listId.lowercase()} ${listName.lowercase()}"
-        return when {
-            "pluto" in key -> "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c3/Pluto_TV_logo_2024.svg/240px-Pluto_TV_logo_2024.svg.png"
-            "samsung" in key -> "https://upload.wikimedia.org/wikipedia/commons/thumb/2/24/Samsung_Logo.svg/240px-Samsung_Logo.svg.png"
-            "rakuten" in key -> "https://upload.wikimedia.org/wikipedia/commons/thumb/4/4c/Rakuten_Global_Brand_Logo.svg/240px-Rakuten_Global_Brand_Logo.svg.png"
-            "wedo" in key -> "https://www.wedotv.com/favicon.ico"
-            "sony" in key -> "https://upload.wikimedia.org/wikipedia/commons/thumb/c/ca/Sony_logo.svg/240px-Sony_logo.svg.png"
+        val domain = when {
+            "pluto" in key -> "pluto.tv"
+            "samsung" in key -> "samsungtvplus.com"
+            "rakuten" in key -> "rakuten.tv"
+            "wedo" in key -> "wedotv.com"
+            "sony" in key -> "sony.com"
             else -> null
-        }
+        } ?: return null
+        return "https://www.google.com/s2/favicons?domain=$domain&sz=128"
     }
 }
