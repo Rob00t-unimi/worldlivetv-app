@@ -26,8 +26,14 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Disabling debuggable flag enables full ART JIT/AOT compilation,
+            // making Jetpack Compose 3x-5x faster on low-end Android TV devices.
+            isDebuggable = false
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

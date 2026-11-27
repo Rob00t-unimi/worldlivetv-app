@@ -326,6 +326,7 @@ private fun WltvUnifiedApp(
 
     var isLoading by remember { mutableStateOf(true) }
     var statusLabel by remember { mutableStateOf("Loading...") }
+    var forceRefreshTrigger by remember { mutableIntStateOf(0) }
     var tuneJob by remember { mutableStateOf<Job?>(null) }
     var scheduledSwitchJob by remember { mutableStateOf<Job?>(null) }
     var autoPlayedInitial by remember { mutableStateOf(false) }
@@ -459,37 +460,47 @@ private fun WltvUnifiedApp(
         }
     }
 
-    // Off-main-thread disk cache load + background network refresh
-    LaunchedEffect(Unit) {
-        favorites = withContext(Dispatchers.IO) { FavoritesStore.getFavorites(context) }
+    // Off-main-thread disk cache load; skip heavy network + XML parsing if cache is < 6h old
+    LaunchedEffect(forceRefreshTrigger) {
+        if (forceRefreshTrigger == 0) {
+            favorites = withContext(Dispatchers.IO) { FavoritesStore.getFavorites(context) }
 
-        val (cachedLists, cachedChannels, cachedEpg) = withContext(Dispatchers.IO) {
-            Triple(
-                LocalDataCache.loadLists(context),
-                LocalDataCache.loadChannels(context),
-                LocalDataCache.loadEpg(context)
-            )
-        }
-
-        if (cachedLists.isNotEmpty()) {
-            val orderedCachedLists = OrderStore.applyListOrder(context, cachedLists)
-            allRemoteLists = orderedCachedLists
-            enabledListIds = OrderStore.getEnabledListIds(context, orderedCachedLists)
-            activeListId = orderedCachedLists.firstOrNull { enabledListIds.contains(it.id) }?.id.orEmpty()
-        }
-        if (cachedChannels.isNotEmpty()) {
-            val filtered = withContext(Dispatchers.Default) {
-                cachedChannels.filterNot {
-                    ChannelBlacklist.isHidden(context, ChannelBlacklist.keyFor(it.channel.broadcaster, it.channel.channel, it.channel.channelId))
-                }
+            val (cachedLists, cachedChannels, cachedEpg) = withContext(Dispatchers.IO) {
+                Triple(
+                    LocalDataCache.loadLists(context),
+                    LocalDataCache.loadChannels(context),
+                    LocalDataCache.loadEpg(context)
+                )
             }
-            unifiedChannels = filtered
-            isLoading = false
-            statusLabel = "Channels (${filtered.count { enabledListIds.contains(it.listId) }})"
-        }
-        if (cachedEpg != null) {
-            epgIcons = cachedEpg.icons
-            epgPrograms = cachedEpg.programs
+
+            if (cachedLists.isNotEmpty()) {
+                val orderedCachedLists = OrderStore.applyListOrder(context, cachedLists)
+                allRemoteLists = orderedCachedLists
+                enabledListIds = OrderStore.getEnabledListIds(context, orderedCachedLists)
+                activeListId = orderedCachedLists.firstOrNull { enabledListIds.contains(it.id) }?.id.orEmpty()
+            }
+            if (cachedChannels.isNotEmpty()) {
+                val filtered = withContext(Dispatchers.Default) {
+                    cachedChannels.filterNot {
+                        ChannelBlacklist.isHidden(context, ChannelBlacklist.keyFor(it.channel.broadcaster, it.channel.channel, it.channel.channelId))
+                    }
+                }
+                unifiedChannels = filtered
+                isLoading = false
+                statusLabel = "Channels (${filtered.count { enabledListIds.contains(it.listId) }})"
+            }
+            if (cachedEpg != null) {
+                epgIcons = cachedEpg.icons
+                epgPrograms = cachedEpg.programs
+            }
+
+            // If cache is valid and fresh (< 6 hours), skip heavy network M3U8 + XMLTV parsing!
+            val fresh = withContext(Dispatchers.IO) { LocalDataCache.isCacheFresh(context, 6) }
+            if (fresh && cachedLists.isNotEmpty() && cachedChannels.isNotEmpty() && cachedEpg != null) {
+                return@LaunchedEffect
+            }
+        } else {
+            statusLabel = "Refreshing lists & EPG..."
         }
 
         scope.launch(Dispatchers.IO) { runCatching { WltvBridge.checkHotfix(context) } }
@@ -567,26 +578,25 @@ private fun WltvUnifiedApp(
         }
     }
 
-    // Low-priority background channel cleaner: waits 20s after startup, pauses during buffering,
-    // and flushes removals in large batches every 4 seconds so UI/GIL never stutters.
+    // Low-priority background channel cleaner: ONLY runs while menu is closed & video is playing smoothly
     LaunchedEffect(isLoading, autoHideBroken) {
         if (!isLoading && autoHideBroken && activeUnifiedChannels.isNotEmpty()) {
-            delay(20_000)
+            delay(30_000)
             val snapshot = activeUnifiedChannels.toList()
-            for (batch in snapshot.chunked(6)) {
+            for (batch in snapshot.chunked(4)) {
                 if (!autoHideBroken) break
-                while (isBuffering) delay(1000)
+                while (showMenuOverlay || isBuffering) delay(2000)
                 val deadKeys = ArrayList<String>()
                 for (item in batch) {
                     if (!autoHideBroken) break
-                    while (isBuffering) delay(500)
+                    while (showMenuOverlay || isBuffering) delay(2000)
                     val ok = WltvBridge.checkChannelAlive(context, item.channel)
                     if (!ok) {
                         val k = ChannelBlacklist.keyFor(item.channel.broadcaster, item.channel.channel, item.channel.channelId)
                         ChannelBlacklist.hide(context, k)
                         deadKeys.add(k)
                     }
-                    delay(200)
+                    delay(400)
                 }
                 if (deadKeys.isNotEmpty()) {
                     val deadSet = deadKeys.toHashSet()
@@ -594,7 +604,7 @@ private fun WltvUnifiedApp(
                         ChannelBlacklist.keyFor(it.channel.broadcaster, it.channel.channel, it.channel.channelId) in deadSet
                     }
                 }
-                delay(2500)
+                delay(5000)
             }
         }
     }
@@ -1416,6 +1426,30 @@ private fun WltvUnifiedApp(
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(text = "Restore ($hiddenCount)", color = TextPrimary, fontSize = 14.sp)
                                     }
+                                }
+                            }
+
+                            Surface(
+                                onClick = {
+                                    showSettingsModal = false
+                                    forceRefreshTrigger += 1
+                                },
+                                shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                colors = ClickableSurfaceDefaults.colors(
+                                    containerColor = CardSurface,
+                                    focusedContainerColor = CardFocused,
+                                    contentColor = TextPrimary,
+                                    focusedContentColor = TextPrimary
+                                ),
+                                border = ClickableSurfaceDefaults.border(
+                                    focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(text = "Refresh Now", color = AccentCyan, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }

@@ -15,6 +15,14 @@ object LocalDataCache {
     private const val FILE_CHANNELS = "cache_channels.json"
     private const val FILE_EPG = "cache_epg.json"
 
+    fun isCacheFresh(context: Context, maxAgeHours: Int = 6): Boolean {
+        val f1 = File(context.filesDir, FILE_CHANNELS)
+        val f2 = File(context.filesDir, FILE_EPG)
+        if (!f1.exists() || !f2.exists()) return false
+        val ageMs = System.currentTimeMillis() - minOf(f1.lastModified(), f2.lastModified())
+        return ageMs in 0..(maxAgeHours * 3600_000L)
+    }
+
     fun saveLists(context: Context, lists: List<WltvList>) {
         runCatching {
             val arr = JSONArray()

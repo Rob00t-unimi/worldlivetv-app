@@ -17,9 +17,10 @@ object LogoCache {
             loader ?: ImageLoader.Builder(context.applicationContext)
                 .memoryCachePolicy(CachePolicy.ENABLED)
                 .diskCachePolicy(CachePolicy.ENABLED)
+                .allowRgb565(true)
                 .memoryCache {
                     MemoryCache.Builder(context.applicationContext)
-                        .maxSizePercent(0.15)
+                        .maxSizePercent(0.12)
                         .build()
                 }
                 .diskCache {
@@ -37,7 +38,8 @@ object LogoCache {
     fun lowResRequest(context: Context, url: String): ImageRequest {
         return ImageRequest.Builder(context)
             .data(url)
-            .size(96, 96)
+            .size(72, 72)
+            .allowRgb565(true)
             .diskCachePolicy(CachePolicy.ENABLED)
             .memoryCachePolicy(CachePolicy.ENABLED)
             .build()
