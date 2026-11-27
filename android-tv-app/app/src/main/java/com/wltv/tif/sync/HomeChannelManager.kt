@@ -247,13 +247,15 @@ object HomeChannelManager {
             val hasTiming = currentProg != null && currentProg.stopMs > currentProg.startMs
             val builder = PreviewProgram.Builder()
                 .setChannelId(channelId)
-                // TYPE_TV_EPISODE enables the playback progress bar in Android TV Launcher
+                // TYPE_TV_EPISODE with duration + lastPlaybackPosition (and live=false) renders the progress bar in Android TV Launcher
                 .setType(if (hasTiming) TvContractCompat.PreviewPrograms.TYPE_TV_EPISODE else TvContractCompat.PreviewPrograms.TYPE_CHANNEL)
                 .setTitle(titleText)
                 .setAuthor(ch.name)
                 .setDescription(desc)
                 .setPosterArtUri(Uri.parse(poster))
                 .setThumbnailUri(Uri.parse(chLogo))
+                .setLogoUri(Uri.parse(chLogo))
+                .setLogoContentDescription(ch.name)
                 .setPosterArtAspectRatio(TvContractCompat.PreviewPrograms.ASPECT_RATIO_16_9)
                 .setIntentUri(intentUri)
                 .setInternalProviderId(key)
@@ -263,7 +265,7 @@ object HomeChannelManager {
                 val durMs = (currentProg.stopMs - currentProg.startMs).coerceAtLeast(1L)
                 val posMs = (nowMs - currentProg.startMs).coerceIn(1L, durMs)
                 builder
-                    .setLive(nowMs in currentProg.startMs..currentProg.stopMs)
+                    .setLive(false)
                     .setStartTimeUtcMillis(currentProg.startMs)
                     .setEndTimeUtcMillis(currentProg.stopMs)
                     .setDurationMillis(durMs.toInt())
