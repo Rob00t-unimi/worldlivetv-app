@@ -310,7 +310,7 @@ def fetch_epg_data(channel_ids_json: str, max_per_channel: int = 10) -> str:
                         desc_el = elem.find("desc")
                         icon_el = elem.find("icon")
                         raw_desc = desc_el.text if desc_el is not None and desc_el.text else ""
-                        clean_desc = re.sub(r"(?i)\bepg\s+by\s+[^\n\r]*", "", raw_desc).strip()
+                        clean_desc = re.sub(r"(?i)\s*[-–]?\s*\bepg\s+by\s+[^\n\r]*", "", raw_desc).strip()
                         lst.append({
                             "title": title_el.text if title_el is not None and title_el.text else "",
                             "desc": clean_desc,
@@ -429,6 +429,23 @@ def _is_channel_alive(ch: dict) -> bool:
             return r.status_code < 400
     except Exception:
         return False
+
+
+def check_channel_alive(broadcaster: str, channel: str, list_name: str = "", group_id: str = "", channel_id: str = "") -> bool:
+    """Checks a single channel availability with 4s timeout for background cleanup."""
+    global _VERIFY_MODE
+    init()
+    _VERIFY_MODE = True
+    try:
+        return _is_channel_alive({
+            "broadcaster": broadcaster,
+            "channel": channel,
+            "listName": list_name,
+            "groupId": group_id,
+            "channelId": channel_id,
+        })
+    finally:
+        _VERIFY_MODE = False
 
 
 def filter_working_channels(channels_json: str, max_workers: int = 16) -> str:

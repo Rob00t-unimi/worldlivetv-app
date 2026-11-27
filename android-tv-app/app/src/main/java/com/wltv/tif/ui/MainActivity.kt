@@ -196,6 +196,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && !showMenuOverlay && hasActiveVideo) {
+            if (event.keyCode == KeyEvent.KEYCODE_MENU ||
+                event.keyCode == KeyEvent.KEYCODE_TV_CONTENTS_MENU ||
+                event.keyCode == KeyEvent.KEYCODE_MEDIA_TOP_MENU
+            ) {
+                showMenuOverlay = true
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (!showMenuOverlay && hasActiveVideo) {
             when (keyCode) {
@@ -271,6 +284,7 @@ private fun WltvUnifiedApp(
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val tvGuideListState = rememberLazyListState()
     val imageLoader = remember { LogoCache.getLoader(context) }
 
     var allRemoteLists by remember { mutableStateOf<List<WltvList>>(emptyList()) }
@@ -434,22 +448,6 @@ private fun WltvUnifiedApp(
             epgPrograms = cachedEpg.programs
         }
 
-        // Auto-start on last watched channel like a real TV
-        if (!autoPlayedInitial && cachedChannels.isNotEmpty()) {
-            val lastKey = OrderStore.getLastChannelKey(context)
-            if (!lastKey.isNullOrBlank()) {
-                val activeList = cachedChannels.filter {
-                    enabledListIds.contains(it.listId) &&
-                        !ChannelBlacklist.isHidden(context, ChannelBlacklist.keyFor(it.channel.broadcaster, it.channel.channel, it.channel.channelId))
-                }
-                val idx = activeList.indexOfFirst { FavoritesStore.keyFor(it.channel) == lastKey }
-                if (idx >= 0) {
-                    autoPlayedInitial = true
-                    playChannelAt(idx)
-                }
-            }
-        }
-
         scope.launch { runCatching { WltvBridge.checkHotfix(context) } }
 
         runCatching {
@@ -508,6 +506,46 @@ private fun WltvUnifiedApp(
         }
     }
 
+    // Auto-start on last watched channel once activeUnifiedChannels is composed
+    LaunchedEffect(activeUnifiedChannels) {
+        if (!autoPlayedInitial && activeUnifiedChannels.isNotEmpty()) {
+            val lastKey = OrderStore.getLastChannelKey(context)
+            if (!lastKey.isNullOrBlank()) {
+                val idx = activeUnifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == lastKey }
+                if (idx >= 0) {
+                    autoPlayedInitial = true
+                    playChannelAt(idx)
+                }
+            }
+        }
+    }
+
+    // Background channel cleaner: tests channels in throttled batches and removes dead ones
+    LaunchedEffect(isLoading, autoHideBroken) {
+        if (!isLoading && autoHideBroken && activeUnifiedChannels.isNotEmpty()) {
+            val snapshot = activeUnifiedChannels.toList()
+            for (batch in snapshot.chunked(4)) {
+                if (!autoHideBroken) break
+                val deadKeys = coroutineScope {
+                    batch.map { item ->
+                        async {
+                            val ok = WltvBridge.checkChannelAlive(context, item.channel)
+                            if (!ok) ChannelBlacklist.keyFor(item.channel.broadcaster, item.channel.channel, item.channel.channelId) else null
+                        }
+                    }.awaitAll().filterNotNull()
+                }
+                if (deadKeys.isNotEmpty()) {
+                    for (k in deadKeys) ChannelBlacklist.hide(context, k)
+                    val deadSet = deadKeys.toSet()
+                    unifiedChannels = unifiedChannels.filterNot {
+                        ChannelBlacklist.keyFor(it.channel.broadcaster, it.channel.channel, it.channel.channelId) in deadSet
+                    }
+                }
+                delay(250)
+            }
+        }
+    }
+
     // Build UI rows respecting enabled lists + search filter
     val uiRows = remember(activeUnifiedChannels, navMode, favorites, searchQuery, epgPrograms) {
         val q = searchQuery.trim().lowercase()
@@ -535,6 +573,9 @@ private fun WltvUnifiedApp(
             }
             NavMode.FAVORITES -> {
                 favorites
+                    .filter { fav ->
+                        !ChannelBlacklist.isHidden(context, ChannelBlacklist.keyFor(fav.broadcaster, fav.channel, fav.channelId))
+                    }
                     .filter {
                         q.isEmpty() ||
                             it.name.lowercase().contains(q) ||
@@ -783,15 +824,20 @@ private fun WltvUnifiedApp(
                             }
                         )
                         SpecialFeaturePill(
-                            label = "TV Guide",
-                            sub = "EPG",
-                            icon = Icons.Default.CalendarMonth,
+                            label = if (navMode == NavMode.TV_GUIDE) "Channels List" else "TV Guide",
+                            sub = if (navMode == NavMode.TV_GUIDE) "List" else "EPG",
+                            icon = if (navMode == NavMode.TV_GUIDE) Icons.Default.LiveTv else Icons.Default.CalendarMonth,
                             accent = Color(0xFF81C784),
                             selected = navMode == NavMode.TV_GUIDE,
                             modifier = Modifier.weight(1f),
                             onClick = {
-                                navMode = NavMode.TV_GUIDE
-                                statusLabel = "TV Guide (EPG)"
+                                if (navMode == NavMode.TV_GUIDE) {
+                                    navMode = NavMode.ALL_LISTS
+                                    statusLabel = "All Channels (${activeUnifiedChannels.size})"
+                                } else {
+                                    navMode = NavMode.TV_GUIDE
+                                    statusLabel = "TV Guide (EPG)"
+                                }
                             }
                         )
                     }
@@ -831,14 +877,24 @@ private fun WltvUnifiedApp(
                                 selected = navMode == NavMode.ALL_LISTS && activeListId == list.id,
                                 isMoving = isMoving,
                                 onClick = {
-                                    navMode = NavMode.ALL_LISTS
                                     activeListId = list.id
-                                    statusLabel = "All Channels (${activeUnifiedChannels.size})"
-                                    val sepIdx = uiRows.indexOfFirst {
-                                        it is UiRow.Separator && it.listId == list.id
+                                    if (navMode == NavMode.FAVORITES) {
+                                        navMode = NavMode.ALL_LISTS
                                     }
-                                    if (sepIdx >= 0) {
-                                        scope.launch { listState.scrollToItem(sepIdx) }
+                                    if (navMode == NavMode.TV_GUIDE) {
+                                        val guideRows = uiRows.filterIsInstance<UiRow.ChannelItem>()
+                                        val targetIdx = guideRows.indexOfFirst { it.item.listId == list.id }
+                                        if (targetIdx >= 0) {
+                                            scope.launch { tvGuideListState.scrollToItem(targetIdx) }
+                                        }
+                                    } else {
+                                        statusLabel = "All Channels (${activeUnifiedChannels.size})"
+                                        val sepIdx = uiRows.indexOfFirst {
+                                            it is UiRow.Separator && it.listId == list.id
+                                        }
+                                        if (sepIdx >= 0) {
+                                            scope.launch { listState.scrollToItem(sepIdx) }
+                                        }
                                     }
                                 },
                                 onLongClick = {
@@ -940,6 +996,7 @@ private fun WltvUnifiedApp(
                         TvGuideTimelineGrid(
                             channels = uiRows.filterIsInstance<UiRow.ChannelItem>(),
                             epgPrograms = epgPrograms,
+                            listState = tvGuideListState,
                             logoFor = ::logoFor,
                             imageLoader = imageLoader,
                             onPlay = { globalIdx -> playChannelAt(globalIdx) },
@@ -1542,7 +1599,7 @@ private fun ChannelRowCard(
                                 text = cleanDesc,
                                 color = Color(0xFF9BA3AF),
                                 fontSize = 12.sp,
-                                maxLines = if (isTvGuideMode) 3 else 1,
+                                maxLines = 5,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
@@ -1556,6 +1613,20 @@ private fun ChannelRowCard(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+
+                if (currentProg != null && currentProg.icon.isNotBlank()) {
+                    Spacer(modifier = Modifier.width(10.dp))
+                    AsyncImage(
+                        model = LogoCache.lowResRequest(LocalContext.current, currentProg.icon),
+                        imageLoader = imageLoader,
+                        contentDescription = currentProg.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(width = 64.dp, height = 84.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xFF0E1117))
+                    )
                 }
             }
         }
@@ -1609,6 +1680,7 @@ private fun ChannelRowCard(
 private fun TvGuideTimelineGrid(
     channels: List<UiRow.ChannelItem>,
     epgPrograms: Map<String, List<EpgProgram>>,
+    listState: androidx.compose.foundation.lazy.LazyListState,
     logoFor: (WltvChannel) -> String,
     imageLoader: coil.ImageLoader,
     onPlay: (Int) -> Unit,
@@ -1671,7 +1743,7 @@ private fun TvGuideTimelineGrid(
                             text = cleanDesc,
                             color = Color(0xFFC9D1D9),
                             fontSize = 12.sp,
-                            maxLines = 2,
+                            maxLines = 4,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -1721,6 +1793,7 @@ private fun TvGuideTimelineGrid(
 
         // Channel + synchronized horizontal EPG schedule rows
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1871,7 +1944,7 @@ private fun TvGuideTimelineGrid(
 }
 
 private fun cleanEpgDesc(desc: String): String {
-    return desc.replace(Regex("(?i)\\bepg\\s+by\\s+[^\\n\\r]*"), "").trim()
+    return desc.replace(Regex("(?i)\\s*[-–]?\\s*\\bepg\\s+by\\s+[^\\n\\r]*"), "").trim()
 }
 
 private fun formatTime(ms: Long): String {

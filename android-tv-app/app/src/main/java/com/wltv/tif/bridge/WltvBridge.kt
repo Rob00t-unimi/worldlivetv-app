@@ -213,6 +213,22 @@ object WltvBridge {
         }
     }
 
+    suspend fun checkChannelAlive(
+        context: Context,
+        ch: WltvChannel
+    ): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            getModule(context).callAttr(
+                "check_channel_alive",
+                ch.broadcaster,
+                ch.channel,
+                ch.listName,
+                ch.groupId,
+                ch.channelId
+            ).toBoolean()
+        }.getOrDefault(true)
+    }
+
     suspend fun resolveChannel(
         context: Context,
         broadcaster: String,
