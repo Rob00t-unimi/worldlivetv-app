@@ -165,6 +165,7 @@ class MainActivity : ComponentActivity() {
     private var showOsd by mutableStateOf(false)
     private var hasActiveVideo by mutableStateOf(false)
     private var isBuffering by mutableStateOf(false)
+    private var isPaused by mutableStateOf(false)
     private var currentPlayingIndex by mutableIntStateOf(-1)
     private var zapSignal by mutableIntStateOf(0)
     private var osdProgramOffset by mutableIntStateOf(0)
@@ -201,6 +202,7 @@ class MainActivity : ComponentActivity() {
                     showOsd = showOsd,
                     hasActiveVideo = hasActiveVideo,
                     isBuffering = isBuffering,
+                    isPaused = isPaused,
                     currentPlayingIndex = currentPlayingIndex,
                     zapSignal = zapSignal,
                     osdProgramOffset = osdProgramOffset,
@@ -209,9 +211,11 @@ class MainActivity : ComponentActivity() {
                     onModalStateChanged = { modalOpen = it },
                     onMovingStateChanged = { movingActive = it },
                     onSetBuffering = { isBuffering = it },
+                    onSetPaused = { isPaused = it },
                     onVideoStarted = { idx ->
                         currentPlayingIndex = idx
                         osdProgramOffset = 0
+                        isPaused = false
                         hasActiveVideo = true
                         showMenuOverlay = false
                         revealOsdTemporarily()
@@ -282,6 +286,34 @@ class MainActivity : ComponentActivity() {
                     }
                     return true
                 }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    player?.let { p ->
+                        if (p.isPlaying || p.playWhenReady) {
+                            p.pause()
+                            isPaused = true
+                            showOsd = true
+                            osdJob?.cancel()
+                        } else {
+                            p.play()
+                            isPaused = false
+                            revealOsdTemporarily()
+                        }
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                    player?.pause()
+                    isPaused = true
+                    showOsd = true
+                    osdJob?.cancel()
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                    player?.play()
+                    isPaused = false
+                    revealOsdTemporarily()
+                    return true
+                }
                 KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BACK -> {
                     showMenuOverlay = true
                     return true
@@ -315,6 +347,7 @@ private fun WltvUnifiedApp(
     showOsd: Boolean,
     hasActiveVideo: Boolean,
     isBuffering: Boolean,
+    isPaused: Boolean,
     currentPlayingIndex: Int,
     zapSignal: Int,
     osdProgramOffset: Int,
@@ -323,6 +356,7 @@ private fun WltvUnifiedApp(
     onModalStateChanged: (Boolean) -> Unit,
     onMovingStateChanged: (Boolean) -> Unit,
     onSetBuffering: (Boolean) -> Unit,
+    onSetPaused: (Boolean) -> Unit,
     onVideoStarted: (Int) -> Unit
 ) {
     val context = LocalContext.current
@@ -483,6 +517,14 @@ private fun WltvUnifiedApp(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                    // Recover gracefully after a long pause on a live stream
+                    player.seekToDefaultPosition()
+                    player.prepare()
+                    player.playWhenReady = true
+                    onSetPaused(false)
+                    return
+                }
                 onSetBuffering(false)
                 activeUnifiedChannels.getOrNull(currentPlayingIndex)?.channel?.let { broken ->
                     markChannelDead(broken)
@@ -770,6 +812,25 @@ private fun WltvUnifiedApp(
                 strokeWidth = 3.dp,
                 modifier = Modifier.align(Alignment.Center)
             )
+        }
+
+        if (isPaused && hasActiveVideo && !showMenuOverlay) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(28.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(BgObsidianGlass)
+                    .border(1.5.dp, AccentCyan, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 18.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    text = if (appLanguage == AppLang.IT) "⏸  IN PAUSA" else "⏸  PAUSED",
+                    color = AccentCyan,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
         // LAYER 1B: Modern Bottom OSD Bar (no heavy animation wrapper)
