@@ -223,12 +223,10 @@ class MainActivity : ComponentActivity() {
                     if (osdProgramOffset > 0) {
                         osdProgramOffset -= 1
                         revealOsdTemporarily()
-                    } else {
-                        showMenuOverlay = true
                     }
                     return true
                 }
-                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> {
+                KeyEvent.KEYCODE_MENU -> {
                     showMenuOverlay = true
                     return true
                 }
@@ -292,6 +290,7 @@ private fun WltvUnifiedApp(
     // Modals
     var detailChannel by remember { mutableStateOf<WltvChannel?>(null) }
     var showSettingsModal by remember { mutableStateOf(false) }
+    var autoHideBroken by remember { mutableStateOf(OrderStore.isAutoHideBrokenEnabled(context)) }
 
     var isLoading by remember { mutableStateOf(true) }
     var statusLabel by remember { mutableStateOf("Loading WorldLiveTV...") }
@@ -317,6 +316,7 @@ private fun WltvUnifiedApp(
     }
 
     fun markChannelDead(ch: WltvChannel) {
+        if (!autoHideBroken) return
         val key = ChannelBlacklist.keyFor(ch.broadcaster, ch.channel, ch.channelId)
         ChannelBlacklist.hide(context, key)
         unifiedChannels = unifiedChannels.filterNot {
@@ -1190,11 +1190,43 @@ private fun WltvUnifiedApp(
                                 Text("Done", color = Color.White, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                             }
                         }
-                        Spacer(modifier = Modifier.height(12.dp))
-                        LazyColumn(
-                            modifier = Modifier.height(340.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Surface(
+                        onClick = {
+                            val next = !autoHideBroken
+                            autoHideBroken = next
+                            OrderStore.setAutoHideBrokenEnabled(context, next)
+                        },
+                        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                        colors = ClickableSurfaceDefaults.colors(
+                            containerColor = Color(0xFF0E1117),
+                            focusedContainerColor = Color(0xFF212936),
+                            contentColor = Color.White,
+                            focusedContentColor = Color.White
+                        ),
+                        border = ClickableSurfaceDefaults.border(
+                            focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Icon(
+                                imageVector = if (autoHideBroken) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                contentDescription = null,
+                                tint = if (autoHideBroken) Color(0xFF81C784) else Color.Gray
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(text = "Auto-hide unavailable channels", color = Color.White, fontSize = 16.sp)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    LazyColumn(
+                        modifier = Modifier.height(290.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                             itemsIndexed(allRemoteLists) { _, list ->
                                 val enabled = enabledListIds.contains(list.id)
                                 Surface(

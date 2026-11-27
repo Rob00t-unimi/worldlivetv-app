@@ -11,6 +11,19 @@ object OrderStore {
     private const val KEY_CHANNEL_ORDER = "channel_order"
     private const val KEY_ENABLED_LISTS = "enabled_lists"
     private const val KEY_LAST_CHANNEL = "last_channel_key"
+    private const val KEY_AUTO_HIDE_BROKEN = "auto_hide_broken"
+
+    fun isAutoHideBrokenEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_HIDE_BROKEN, true)
+    }
+
+    fun setAutoHideBrokenEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_HIDE_BROKEN, enabled)
+            .apply()
+    }
 
     fun getLastChannelKey(context: Context): String? {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
