@@ -181,6 +181,30 @@ object WltvBridge {
         EpgBundle(icons, programs)
     }
 
+    suspend fun fetchChannelFullEpg(
+        context: Context,
+        tvgId: String,
+        maxItems: Int = 50
+    ): List<EpgProgram> = withContext(Dispatchers.IO) {
+        if (tvgId.isBlank()) return@withContext emptyList()
+        val raw = getModule(context).callAttr("fetch_channel_full_epg", tvgId, maxItems).toString()
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val p = arr.getJSONObject(i)
+                add(
+                    EpgProgram(
+                        title = p.optString("title"),
+                        desc = p.optString("desc"),
+                        startMs = p.optLong("startMs"),
+                        stopMs = p.optLong("stopMs"),
+                        icon = p.optString("icon")
+                    )
+                )
+            }
+        }
+    }
+
     suspend fun fetchEpgPrograms(
         context: Context,
         channelIds: List<String>,

@@ -7,12 +7,9 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.annotation.OptIn
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,6 +39,7 @@ import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Radio
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -52,6 +50,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -66,9 +65,6 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
@@ -78,11 +74,14 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -107,25 +106,45 @@ import com.wltv.tif.sync.FavoritesStore
 import com.wltv.tif.sync.LocalDataCache
 import com.wltv.tif.sync.LogoCache
 import com.wltv.tif.sync.OrderStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import kotlinx.coroutines.withContext
+import java.util.Calendar
 
+// Modern sleek TV Color Tokens
+private val BgObsidianGlass = Color(0xE8090C10)
+private val BgObsidianSolid = Color(0xFF090C10)
+private val CardSurface = Color(0xCC121721)
+private val CardFocused = Color(0xFF1B2A3E)
+private val CardSelected = Color(0xFF162436)
+private val AccentCyan = Color(0xFF38BDF8)
+private val AccentGold = Color(0xFFFBBF24)
+private val AccentEmerald = Color(0xFF34D399)
+private val AccentOrange = Color(0xFFFB923C)
+private val TextPrimary = Color(0xFFF3F4F6)
+private val TextSecondary = Color(0xFF9CA3AF)
+private val DividerSubtle = Color(0x1FFFFFFF)
+
+@Immutable
 data class UnifiedChannel(
     val listId: String,
     val listName: String,
-    val channel: WltvChannel
+    val channel: WltvChannel,
+    val uniqueKey: String = "${listId}|${channel.broadcaster}|${channel.channel}|${channel.channelId}"
 )
 
-sealed class UiRow {
-    data class Separator(val listId: String, val title: String, val count: Int) : UiRow()
-    data class ChannelItem(val item: UnifiedChannel, val globalIndex: Int) : UiRow()
+@Immutable
+sealed class UiRow(val stableKey: String, val contentType: Int) {
+    data class Separator(val listId: String, val title: String, val count: Int) :
+        UiRow("sep_$listId", 0)
+
+    data class ChannelItem(val item: UnifiedChannel, val globalIndex: Int) :
+        UiRow("ch_${item.uniqueKey}_$globalIndex", 1)
 }
 
 private enum class NavMode {
@@ -158,9 +177,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    primary = Color(0xFF4FC3F7),
-                    background = Color(0xFF0D1117),
-                    surface = Color(0xFF161B22)
+                    primary = AccentCyan,
+                    background = BgObsidianSolid,
+                    surface = CardSurface
                 )
             ) {
                 WltvUnifiedApp(
@@ -213,7 +232,6 @@ class MainActivity : ComponentActivity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (!showMenuOverlay && hasActiveVideo) {
             when (keyCode) {
-                // Up increases channel number (+1), Down decreases channel number (-1)
                 KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
                     zapSignal += 1
                     revealOsdTemporarily()
@@ -240,7 +258,7 @@ class MainActivity : ComponentActivity() {
                     }
                     return true
                 }
-                KeyEvent.KEYCODE_MENU -> {
+                KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BACK -> {
                     showMenuOverlay = true
                     return true
                 }
@@ -293,26 +311,30 @@ private fun WltvUnifiedApp(
     var unifiedChannels by remember { mutableStateOf<List<UnifiedChannel>>(emptyList()) }
     var epgIcons by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var epgPrograms by remember { mutableStateOf<Map<String, List<EpgProgram>>>(emptyMap()) }
-    var favorites by remember { mutableStateOf(FavoritesStore.getFavorites(context)) }
+    var favorites by remember { mutableStateOf<List<WltvChannel>>(emptyList()) }
     var navMode by remember { mutableStateOf(NavMode.ALL_LISTS) }
     var activeListId by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
 
-    // Long-press OK reorder state
     var movingListId by remember { mutableStateOf<String?>(null) }
     var movingChannelKey by remember { mutableStateOf<String?>(null) }
 
-    // Modals
     var detailChannel by remember { mutableStateOf<WltvChannel?>(null) }
+    var detailChannelFullEpg by remember { mutableStateOf<List<EpgProgram>>(emptyList()) }
     var showSettingsModal by remember { mutableStateOf(false) }
     var autoHideBroken by remember { mutableStateOf(OrderStore.isAutoHideBrokenEnabled(context)) }
 
     var isLoading by remember { mutableStateOf(true) }
-    var statusLabel by remember { mutableStateOf("Loading WorldLiveTV...") }
+    var statusLabel by remember { mutableStateOf("Loading...") }
     var tuneJob by remember { mutableStateOf<Job?>(null) }
     var scheduledSwitchJob by remember { mutableStateOf<Job?>(null) }
     var autoPlayedInitial by remember { mutableStateOf(false) }
     var lastHandledZap by remember { mutableIntStateOf(0) }
+
+    // Fast O(1) favorite key lookup
+    val favoriteKeySet = remember(favorites) {
+        favorites.mapTo(HashSet()) { FavoritesStore.keyFor(it) }
+    }
 
     val visibleLists = remember(allRemoteLists, enabledListIds) {
         allRemoteLists.filter { enabledListIds.contains(it.id) }
@@ -330,6 +352,20 @@ private fun WltvUnifiedApp(
         onMovingStateChanged(movingListId != null || movingChannelKey != null)
     }
 
+    // Load full 50-item EPG on demand only when opening a channel's Info modal
+    LaunchedEffect(detailChannel) {
+        val ch = detailChannel
+        if (ch == null) {
+            detailChannelFullEpg = emptyList()
+        } else {
+            detailChannelFullEpg = epgPrograms[ch.tvgId].orEmpty()
+            val full = runCatching { WltvBridge.fetchChannelFullEpg(context, ch.tvgId, 50) }.getOrNull()
+            if (!full.isNullOrEmpty()) {
+                detailChannelFullEpg = full
+            }
+        }
+    }
+
     fun markChannelDead(ch: WltvChannel) {
         if (!autoHideBroken) return
         val key = ChannelBlacklist.keyFor(ch.broadcaster, ch.channel, ch.channelId)
@@ -345,7 +381,7 @@ private fun WltvUnifiedApp(
         val safeIdx = ((index % activeUnifiedChannels.size) + activeUnifiedChannels.size) % activeUnifiedChannels.size
         val target = activeUnifiedChannels[safeIdx].channel
         OrderStore.saveLastChannelKey(context, FavoritesStore.keyFor(target))
-        searchQuery = "" // Auto-clear search after selecting a channel
+        if (searchQuery.isNotEmpty()) searchQuery = ""
         onVideoStarted(safeIdx)
         onSetBuffering(true)
 
@@ -362,7 +398,7 @@ private fun WltvUnifiedApp(
             if (resolved.error.isNotBlank() || resolved.url.isBlank()) {
                 onSetBuffering(false)
                 markChannelDead(target)
-                Toast.makeText(context, "Offline channel hidden: ${target.name}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Unavailable: ${target.name}", Toast.LENGTH_SHORT).show()
                 return@launch
             }
             val source = ExoPlayerBuilder.buildMediaSource(resolved)
@@ -371,22 +407,6 @@ private fun WltvUnifiedApp(
             player.prepare()
             player.playWhenReady = true
         }
-    }
-
-    LaunchedEffect(player) {
-        player.addListener(object : Player.Listener {
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                onSetBuffering(playbackState == Player.STATE_BUFFERING)
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                onSetBuffering(false)
-                activeUnifiedChannels.getOrNull(currentPlayingIndex)?.channel?.let { broken ->
-                    markChannelDead(broken)
-                    Toast.makeText(context, "Removed broken channel: ${broken.name}", Toast.LENGTH_SHORT).show()
-                }
-            }
-        })
     }
 
     fun scheduleAutoSwitch(ch: WltvChannel, prog: EpgProgram) {
@@ -405,15 +425,30 @@ private fun WltvUnifiedApp(
                 FavoritesStore.keyFor(it.channel) == FavoritesStore.keyFor(ch)
             }
             if (idx >= 0) {
-                Toast.makeText(context, "Auto-switching to ${ch.name}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Switching to ${ch.name}", Toast.LENGTH_SHORT).show()
                 playChannelAt(idx)
             }
         }
         Toast.makeText(
             context,
-            "Auto-switch scheduled: ${ch.name} at ${formatTime(prog.startMs)}",
-            Toast.LENGTH_LONG
+            "Auto-switch: ${ch.name} at ${formatTimeFast(prog.startMs)}",
+            Toast.LENGTH_SHORT
         ).show()
+    }
+
+    LaunchedEffect(player) {
+        player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                onSetBuffering(playbackState == Player.STATE_BUFFERING)
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                onSetBuffering(false)
+                activeUnifiedChannels.getOrNull(currentPlayingIndex)?.channel?.let { broken ->
+                    markChannelDead(broken)
+                }
+            }
+        })
     }
 
     LaunchedEffect(zapSignal) {
@@ -424,11 +459,17 @@ private fun WltvUnifiedApp(
         }
     }
 
-    // Initial load: show disk cache IMMEDIATELY (<0.1s), then refresh in background
+    // Off-main-thread disk cache load + background network refresh
     LaunchedEffect(Unit) {
-        val cachedLists = LocalDataCache.loadLists(context)
-        val cachedChannels = LocalDataCache.loadChannels(context)
-        val cachedEpg = LocalDataCache.loadEpg(context)
+        favorites = withContext(Dispatchers.IO) { FavoritesStore.getFavorites(context) }
+
+        val (cachedLists, cachedChannels, cachedEpg) = withContext(Dispatchers.IO) {
+            Triple(
+                LocalDataCache.loadLists(context),
+                LocalDataCache.loadChannels(context),
+                LocalDataCache.loadEpg(context)
+            )
+        }
 
         if (cachedLists.isNotEmpty()) {
             val orderedCachedLists = OrderStore.applyListOrder(context, cachedLists)
@@ -437,23 +478,25 @@ private fun WltvUnifiedApp(
             activeListId = orderedCachedLists.firstOrNull { enabledListIds.contains(it.id) }?.id.orEmpty()
         }
         if (cachedChannels.isNotEmpty()) {
-            val filtered = cachedChannels.filterNot {
-                ChannelBlacklist.isHidden(context, ChannelBlacklist.keyFor(it.channel.broadcaster, it.channel.channel, it.channel.channelId))
+            val filtered = withContext(Dispatchers.Default) {
+                cachedChannels.filterNot {
+                    ChannelBlacklist.isHidden(context, ChannelBlacklist.keyFor(it.channel.broadcaster, it.channel.channel, it.channel.channelId))
+                }
             }
             unifiedChannels = filtered
             isLoading = false
-            statusLabel = "All Channels (${filtered.count { enabledListIds.contains(it.listId) }})"
+            statusLabel = "Channels (${filtered.count { enabledListIds.contains(it.listId) }})"
         }
         if (cachedEpg != null) {
             epgIcons = cachedEpg.icons
             epgPrograms = cachedEpg.programs
         }
 
-        scope.launch { runCatching { WltvBridge.checkHotfix(context) } }
+        scope.launch(Dispatchers.IO) { runCatching { WltvBridge.checkHotfix(context) } }
 
         runCatching {
             val rawLists = WltvBridge.getRemoteLists(context)
-            LocalDataCache.saveLists(context, rawLists)
+            withContext(Dispatchers.IO) { LocalDataCache.saveLists(context, rawLists) }
             val orderedLists = OrderStore.applyListOrder(context, rawLists)
             allRemoteLists = orderedLists
             enabledListIds = OrderStore.getEnabledListIds(context, orderedLists)
@@ -463,7 +506,7 @@ private fun WltvUnifiedApp(
 
             val loadedPerList = coroutineScope {
                 orderedLists.map { list ->
-                    async {
+                    async(Dispatchers.IO) {
                         val chs = runCatching { WltvBridge.fetchChannels(context, list.url) }
                             .getOrDefault(emptyList())
                         list to chs
@@ -471,44 +514,47 @@ private fun WltvUnifiedApp(
                 }.awaitAll()
             }
 
-            val combined = ArrayList<UnifiedChannel>()
-            for ((list, chs) in loadedPerList) {
-                for (ch in chs) {
-                    val key = ChannelBlacklist.keyFor(ch.broadcaster, ch.channel, ch.channelId)
-                    if (!ChannelBlacklist.isHidden(context, key)) {
-                        combined.add(UnifiedChannel(list.id, list.name, ch))
+            val finalUnified = withContext(Dispatchers.Default) {
+                val combined = ArrayList<UnifiedChannel>()
+                for ((list, chs) in loadedPerList) {
+                    for (ch in chs) {
+                        val key = ChannelBlacklist.keyFor(ch.broadcaster, ch.channel, ch.channelId)
+                        if (!ChannelBlacklist.isHidden(context, key)) {
+                            combined.add(UnifiedChannel(list.id, list.name, ch))
+                        }
                     }
                 }
+                val orderedChannels = OrderStore.applyChannelOrder(context, combined.map { it.channel })
+                val byKey = combined.associateBy { FavoritesStore.keyFor(it.channel) }
+                orderedChannels.mapNotNull { byKey[FavoritesStore.keyFor(it)] }
             }
 
-            val orderedChannels = OrderStore.applyChannelOrder(context, combined.map { it.channel })
-            val byKey = combined.associateBy { FavoritesStore.keyFor(it.channel) }
-            val finalUnified = orderedChannels.mapNotNull { byKey[FavoritesStore.keyFor(it)] }
-
             unifiedChannels = finalUnified
-            LocalDataCache.saveChannels(context, finalUnified)
+            withContext(Dispatchers.IO) { LocalDataCache.saveChannels(context, finalUnified) }
             isLoading = false
-            statusLabel = "All Channels (${finalUnified.count { enabledListIds.contains(it.listId) }})"
+            statusLabel = "Channels (${finalUnified.count { enabledListIds.contains(it.listId) }})"
 
-            val tvgIds = finalUnified.mapNotNull { it.channel.tvgId.takeIf(String::isNotBlank) }.distinct()
+            val tvgIds = withContext(Dispatchers.Default) {
+                finalUnified.mapNotNull { it.channel.tvgId.takeIf(String::isNotBlank) }.distinct()
+            }
             if (tvgIds.isNotEmpty()) {
-                val bundle = runCatching { WltvBridge.fetchEpgData(context, tvgIds, 50) }.getOrNull()
+                val bundle = runCatching { WltvBridge.fetchEpgData(context, tvgIds, 5) }.getOrNull()
                 if (bundle != null) {
                     epgIcons = bundle.icons
                     epgPrograms = bundle.programs
-                    LocalDataCache.saveEpg(context, bundle)
+                    withContext(Dispatchers.IO) { LocalDataCache.saveEpg(context, bundle) }
                 }
             }
         }.onFailure {
             isLoading = false
             if (unifiedChannels.isEmpty()) {
-                statusLabel = "Error loading lists: ${it.message}"
+                statusLabel = "Connection error"
             }
         }
     }
 
-    // Auto-start on last watched channel once activeUnifiedChannels is composed
-    LaunchedEffect(activeUnifiedChannels) {
+    // Auto-start on last watched channel once activeUnifiedChannels is ready
+    LaunchedEffect(activeUnifiedChannels.isNotEmpty()) {
         if (!autoPlayedInitial && activeUnifiedChannels.isNotEmpty()) {
             val lastKey = OrderStore.getLastChannelKey(context)
             if (!lastKey.isNullOrBlank()) {
@@ -521,38 +567,43 @@ private fun WltvUnifiedApp(
         }
     }
 
-    // Background channel cleaner: tests channels in throttled batches and removes dead ones
+    // Low-priority background channel cleaner: waits 20s after startup, pauses during buffering,
+    // and flushes removals in large batches every 4 seconds so UI/GIL never stutters.
     LaunchedEffect(isLoading, autoHideBroken) {
         if (!isLoading && autoHideBroken && activeUnifiedChannels.isNotEmpty()) {
+            delay(20_000)
             val snapshot = activeUnifiedChannels.toList()
-            for (batch in snapshot.chunked(4)) {
+            for (batch in snapshot.chunked(6)) {
                 if (!autoHideBroken) break
-                val deadKeys = coroutineScope {
-                    batch.map { item ->
-                        async {
-                            val ok = WltvBridge.checkChannelAlive(context, item.channel)
-                            if (!ok) ChannelBlacklist.keyFor(item.channel.broadcaster, item.channel.channel, item.channel.channelId) else null
-                        }
-                    }.awaitAll().filterNotNull()
+                while (isBuffering) delay(1000)
+                val deadKeys = ArrayList<String>()
+                for (item in batch) {
+                    if (!autoHideBroken) break
+                    while (isBuffering) delay(500)
+                    val ok = WltvBridge.checkChannelAlive(context, item.channel)
+                    if (!ok) {
+                        val k = ChannelBlacklist.keyFor(item.channel.broadcaster, item.channel.channel, item.channel.channelId)
+                        ChannelBlacklist.hide(context, k)
+                        deadKeys.add(k)
+                    }
+                    delay(200)
                 }
                 if (deadKeys.isNotEmpty()) {
-                    for (k in deadKeys) ChannelBlacklist.hide(context, k)
-                    val deadSet = deadKeys.toSet()
+                    val deadSet = deadKeys.toHashSet()
                     unifiedChannels = unifiedChannels.filterNot {
                         ChannelBlacklist.keyFor(it.channel.broadcaster, it.channel.channel, it.channel.channelId) in deadSet
                     }
                 }
-                delay(250)
+                delay(2500)
             }
         }
     }
 
-    // Build UI rows respecting enabled lists + search filter
     val uiRows = remember(activeUnifiedChannels, navMode, favorites, searchQuery, epgPrograms) {
         val q = searchQuery.trim().lowercase()
         when (navMode) {
             NavMode.ALL_LISTS -> {
-                val rows = ArrayList<UiRow>()
+                val rows = ArrayList<UiRow>(activeUnifiedChannels.size + 16)
                 val filtered = if (q.isEmpty()) {
                     activeUnifiedChannels.withIndex().toList()
                 } else {
@@ -611,7 +662,7 @@ private fun WltvUnifiedApp(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // LAYER 1: Fullscreen Live Video Player (keepScreenOn enabled)
+        // LAYER 1: Fullscreen Live Video Player
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -625,106 +676,122 @@ private fun WltvUnifiedApp(
 
         if (isBuffering && hasActiveVideo) {
             CircularProgressIndicator(
-                color = Color(0xFF4FC3F7),
+                color = AccentCyan,
+                strokeWidth = 3.dp,
                 modifier = Modifier.align(Alignment.Center)
             )
         }
 
-        // Bottom OSD when menu overlay is hidden
+        // LAYER 1B: Modern Bottom OSD Bar (no heavy animation wrapper)
         val playingItem = activeUnifiedChannels.getOrNull(currentPlayingIndex)
-        AnimatedVisibility(
-            visible = !showMenuOverlay && showOsd && playingItem != null,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(24.dp)
-        ) {
-            if (playingItem != null) {
-                val ch = playingItem.channel
-                val progs = epgPrograms[ch.tvgId].orEmpty()
-                val nowMs = System.currentTimeMillis()
-                val currentIdx = progs.indexOfFirst { nowMs in it.startMs..it.stopMs }.let { if (it >= 0) it else 0 }
-                val targetIdx = (currentIdx + osdProgramOffset).coerceIn(0, (progs.size - 1).coerceAtLeast(0))
-                val displayedProg = progs.getOrNull(targetIdx)
-                val isFav = favorites.any { FavoritesStore.keyFor(it) == FavoritesStore.keyFor(ch) }
-                val logo = logoFor(ch)
+        if (!showMenuOverlay && showOsd && playingItem != null) {
+            val ch = playingItem.channel
+            val progs = epgPrograms[ch.tvgId].orEmpty()
+            val nowMs = System.currentTimeMillis()
+            val currentIdx = progs.indexOfFirst { nowMs in it.startMs..it.stopMs }.let { if (it >= 0) it else 0 }
+            val targetIdx = (currentIdx + osdProgramOffset).coerceIn(0, (progs.size - 1).coerceAtLeast(0))
+            val displayedProg = progs.getOrNull(targetIdx)
+            val isFav = favoriteKeySet.contains(FavoritesStore.keyFor(ch))
+            val logo = logoFor(ch)
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xD912161E))
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (logo.isNotBlank()) {
-                        AsyncImage(
-                            model = LogoCache.lowResRequest(context, logo),
-                            imageLoader = imageLoader,
-                            contentDescription = ch.name,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                        )
-                        Spacer(modifier = Modifier.width(14.dp))
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 32.dp, vertical = 24.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(BgObsidianGlass)
+                    .border(1.dp, DividerSubtle, RoundedCornerShape(14.dp))
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (logo.isNotBlank()) {
+                    AsyncImage(
+                        model = LogoCache.lowResRequest(context, logo),
+                        imageLoader = imageLoader,
+                        contentDescription = ch.name,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .size(54.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CardSurface)
+                            .padding(4.dp)
+                    )
+                    Spacer(modifier = Modifier.width(16.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (ch.tvgChNo.isNotBlank()) {
+                            Text(
+                                text = ch.tvgChNo,
+                                color = AccentCyan,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(end = 8.dp)
+                            )
+                        }
                         Text(
-                            text = "${if (ch.tvgChNo.isNotBlank()) "${ch.tvgChNo} • " else ""}${ch.name}",
-                            color = Color.White,
-                            fontSize = 20.sp,
+                            text = ch.name,
+                            color = TextPrimary,
+                            fontSize = 19.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (displayedProg != null && displayedProg.title.isNotBlank()) {
+                    }
+                    if (displayedProg != null && displayedProg.title.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = displayedProg.title,
+                            color = AccentCyan,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        ProgramTimeProgressRow(displayedProg, nowMs)
+                        if (displayedProg.desc.isNotBlank()) {
                             Text(
-                                text = displayedProg.title,
-                                color = Color(0xFF4FC3F7),
-                                fontSize = 15.sp,
-                                maxLines = 1,
+                                text = displayedProg.desc,
+                                color = TextSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            ProgramTimeProgressRow(displayedProg, nowMs)
-                            val cleanDesc = cleanEpgDesc(displayedProg.desc)
-                            if (cleanDesc.isNotBlank()) {
-                                Text(
-                                    text = cleanDesc,
-                                    color = Color(0xFFC9D1D9),
-                                    fontSize = 13.sp,
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
                         }
                     }
-                    Text(
-                        text = if (isFav) "★" else "☆",
-                        color = if (isFav) Color(0xFFFFD54F) else Color.Gray,
-                        fontSize = 28.sp,
-                        modifier = Modifier.padding(start = 12.dp)
+                }
+                if (displayedProg != null && displayedProg.icon.isNotBlank()) {
+                    Spacer(modifier = Modifier.width(12.dp))
+                    AsyncImage(
+                        model = LogoCache.lowResRequest(context, displayedProg.icon),
+                        imageLoader = imageLoader,
+                        contentDescription = displayedProg.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(width = 54.dp, height = 72.dp)
+                            .clip(RoundedCornerShape(8.dp))
                     )
                 }
+                Text(
+                    text = if (isFav) "★" else "☆",
+                    color = if (isFav) AccentGold else TextSecondary,
+                    fontSize = 24.sp,
+                    modifier = Modifier.padding(start = 14.dp)
+                )
             }
         }
 
-        // LAYER 2: Semi-transparent TV Menu Overlay (video keeps playing underneath)
-        AnimatedVisibility(
-            visible = showMenuOverlay,
-            enter = fadeIn(),
-            exit = fadeOut()
-        ) {
+        // LAYER 2: Sleek Glass TV Menu Overlay (instant toggle = zero GPU lag)
+        if (showMenuOverlay) {
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(if (hasActiveVideo) Color(0xC80D1117) else Color(0xFF0D1117))
-                    .padding(20.dp)
+                    .background(if (hasActiveVideo) BgObsidianGlass else BgObsidianSolid)
+                    .padding(horizontal = 20.dp, vertical = 16.dp)
                     .onPreviewKeyEvent { ev ->
                         if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
 
-                        // Intercept D-pad when moving a list via long-press OK
                         val mListId = movingListId
                         if (mListId != null) {
                             val idx = allRemoteLists.indexOfFirst { it.id == mListId }
@@ -755,7 +822,6 @@ private fun WltvUnifiedApp(
                             }
                         }
 
-                        // Intercept D-pad when moving a channel via long-press OK
                         val mChKey = movingChannelKey
                         if (mChKey != null) {
                             val idx = unifiedChannels.indexOfFirst {
@@ -790,32 +856,51 @@ private fun WltvUnifiedApp(
                         false
                     }
             ) {
-                // LEFT SIDEBAR
+                // LEFT NAVIGATION RAIL
                 Column(
                     modifier = Modifier
-                        .width(260.dp)
+                        .width(232.dp)
                         .fillMaxHeight()
-                        .padding(end = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(end = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = "WorldLiveTV",
-                        color = Color(0xFF4FC3F7),
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
-                    )
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(AccentCyan.copy(alpha = 0.18f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.LiveTv,
+                                contentDescription = null,
+                                tint = AccentCyan,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "WorldLiveTV",
+                            color = TextPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
 
-                    // Visually distinct Favorites & TV Guide quick-pills
+                    // Distinct Top Pills: Favorites & TV Guide / Channels List
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         SpecialFeaturePill(
                             label = "Favorites",
                             sub = "${favorites.size}",
                             icon = Icons.Default.Star,
-                            accent = Color(0xFFFFD54F),
+                            accent = AccentGold,
                             selected = navMode == NavMode.FAVORITES,
                             modifier = Modifier.weight(1f),
                             onClick = {
@@ -825,16 +910,16 @@ private fun WltvUnifiedApp(
                             }
                         )
                         SpecialFeaturePill(
-                            label = if (navMode == NavMode.TV_GUIDE) "Channels List" else "TV Guide",
+                            label = if (navMode == NavMode.TV_GUIDE) "Channels" else "TV Guide",
                             sub = if (navMode == NavMode.TV_GUIDE) "List" else "EPG",
                             icon = if (navMode == NavMode.TV_GUIDE) Icons.Default.LiveTv else Icons.Default.CalendarMonth,
-                            accent = Color(0xFF81C784),
+                            accent = AccentEmerald,
                             selected = navMode == NavMode.TV_GUIDE,
                             modifier = Modifier.weight(1f),
                             onClick = {
                                 if (navMode == NavMode.TV_GUIDE) {
                                     navMode = NavMode.ALL_LISTS
-                                    statusLabel = "All Channels (${activeUnifiedChannels.size})"
+                                    statusLabel = "Channels (${activeUnifiedChannels.size})"
                                 } else {
                                     navMode = NavMode.TV_GUIDE
                                     statusLabel = "TV Guide (EPG)"
@@ -847,25 +932,28 @@ private fun WltvUnifiedApp(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(1.dp)
-                            .background(Color(0xFF2B313B))
+                            .background(DividerSubtle)
                     )
 
                     if (movingListId != null || movingChannelKey != null) {
                         Text(
-                            text = "Move mode: UP/DOWN to move, OK to lock",
-                            color = Color(0xFFFFB74D),
-                            fontSize = 12.sp,
+                            text = "UP/DOWN to move • OK to lock",
+                            color = AccentOrange,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 4.dp)
                         )
                     }
 
-                    // LISTS WITH NAME + REAL/FALLBACK LOGO (long-press OK to reorder)
+                    // Lists Navigation
                     LazyColumn(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        itemsIndexed(visibleLists) { _, list ->
+                        itemsIndexed(
+                            items = visibleLists,
+                            key = { _, l -> l.id }
+                        ) { _, list ->
                             val (icon, color) = listBadgeFor(list.id)
                             val logoUrl = LogoCache.listLogoUrl(list.id, list.name)
                             val isMoving = movingListId == list.id
@@ -875,7 +963,7 @@ private fun WltvUnifiedApp(
                                 fallbackIcon = icon,
                                 badgeColor = color,
                                 imageLoader = imageLoader,
-                                selected = navMode == NavMode.ALL_LISTS && activeListId == list.id,
+                                selected = activeListId == list.id && navMode != NavMode.FAVORITES,
                                 isMoving = isMoving,
                                 onClick = {
                                     activeListId = list.id
@@ -889,7 +977,7 @@ private fun WltvUnifiedApp(
                                             scope.launch { tvGuideListState.scrollToItem(targetIdx) }
                                         }
                                     } else {
-                                        statusLabel = "All Channels (${activeUnifiedChannels.size})"
+                                        statusLabel = "Channels (${activeUnifiedChannels.size})"
                                         val sepIdx = uiRows.indexOfFirst {
                                             it is UiRow.Separator && it.listId == list.id
                                         }
@@ -906,12 +994,11 @@ private fun WltvUnifiedApp(
                         }
                     }
 
-                    // Settings button to toggle visible lists
                     SidebarListItem(
-                        label = "Settings (Lists)",
+                        label = "Settings",
                         logoUrl = null,
                         fallbackIcon = Icons.Default.Settings,
-                        badgeColor = Color(0xFF9BA3AF),
+                        badgeColor = TextSecondary,
                         imageLoader = imageLoader,
                         selected = false,
                         isMoving = false,
@@ -920,11 +1007,20 @@ private fun WltvUnifiedApp(
                     )
                 }
 
-                // RIGHT CONTENT AREA (with Search Channel bar at the top)
+                // Vertical Divider
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .fillMaxHeight()
+                        .background(DividerSubtle)
+                )
+
+                // RIGHT CONTENT AREA
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .padding(start = 16.dp)
                 ) {
                     Row(
                         modifier = Modifier
@@ -935,9 +1031,9 @@ private fun WltvUnifiedApp(
                     ) {
                         Text(
                             text = statusLabel,
-                            color = Color.White,
+                            color = TextPrimary,
                             fontSize = 18.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -946,39 +1042,37 @@ private fun WltvUnifiedApp(
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            placeholder = { Text("Search channel", color = Color.Gray, fontSize = 13.sp) },
+                            placeholder = { Text("Search channel", color = TextSecondary, fontSize = 13.sp) },
                             leadingIcon = {
                                 Icon(
                                     Icons.Default.Search,
                                     contentDescription = null,
-                                    tint = Color(0xFF4FC3F7),
-                                    modifier = Modifier.size(18.dp)
+                                    tint = AccentCyan,
+                                    modifier = Modifier.size(16.dp)
                                 )
                             },
                             singleLine = true,
+                            shape = RoundedCornerShape(50),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                focusedBorderColor = Color(0xFF4FC3F7),
-                                unfocusedBorderColor = Color(0xFF30363D),
-                                focusedContainerColor = Color(0xCC161B22),
-                                unfocusedContainerColor = Color(0xCC161B22)
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary,
+                                focusedBorderColor = AccentCyan,
+                                unfocusedBorderColor = DividerSubtle,
+                                focusedContainerColor = CardSurface,
+                                unfocusedContainerColor = CardSurface
                             ),
                             modifier = Modifier
-                                .width(260.dp)
+                                .width(240.dp)
+                                .height(48.dp)
                                 .onPreviewKeyEvent { ev ->
                                     if (ev.type == KeyEventType.KeyDown) {
                                         when (ev.key) {
-                                            Key.DirectionDown -> {
+                                            Key.DirectionDown, Key.Back -> {
                                                 focusManager.moveFocus(FocusDirection.Down)
                                                 return@onPreviewKeyEvent true
                                             }
                                             Key.DirectionLeft -> {
                                                 focusManager.moveFocus(FocusDirection.Left)
-                                                return@onPreviewKeyEvent true
-                                            }
-                                            Key.Back -> {
-                                                focusManager.moveFocus(FocusDirection.Down)
                                                 return@onPreviewKeyEvent true
                                             }
                                             else -> {}
@@ -991,7 +1085,7 @@ private fun WltvUnifiedApp(
 
                     if (isLoading) {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = Color(0xFF4FC3F7))
+                            CircularProgressIndicator(color = AccentCyan, strokeWidth = 3.dp)
                         }
                     } else if (navMode == NavMode.TV_GUIDE) {
                         TvGuideTimelineGrid(
@@ -1004,13 +1098,18 @@ private fun WltvUnifiedApp(
                             onScheduleProgram = { ch, prog -> scheduleAutoSwitch(ch, prog) }
                         )
                     } else {
+                        val nowMs = System.currentTimeMillis()
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 24.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            itemsIndexed(uiRows) { _, row ->
+                            itemsIndexed(
+                                items = uiRows,
+                                key = { _, row -> row.stableKey },
+                                contentType = { _, row -> row.contentType }
+                            ) { _, row ->
                                 when (row) {
                                     is UiRow.Separator -> {
                                         val (icon, color) = listBadgeFor(row.listId)
@@ -1018,7 +1117,7 @@ private fun WltvUnifiedApp(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(top = 12.dp, bottom = 4.dp),
+                                                .padding(top = 10.dp, bottom = 2.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             if (logoUrl != null) {
@@ -1027,36 +1126,38 @@ private fun WltvUnifiedApp(
                                                     imageLoader = imageLoader,
                                                     contentDescription = row.title,
                                                     contentScale = ContentScale.Fit,
-                                                    modifier = Modifier.size(20.dp)
+                                                    modifier = Modifier
+                                                        .size(18.dp)
+                                                        .clip(CircleShape)
                                                 )
                                             } else {
                                                 Icon(
                                                     imageVector = icon,
                                                     contentDescription = null,
                                                     tint = color,
-                                                    modifier = Modifier.size(18.dp)
+                                                    modifier = Modifier.size(16.dp)
                                                 )
                                             }
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Text(
                                                 text = "${row.title} (${row.count})",
                                                 color = color,
-                                                fontSize = 15.sp,
+                                                fontSize = 13.sp,
                                                 fontWeight = FontWeight.Bold
                                             )
-                                            Spacer(modifier = Modifier.width(12.dp))
+                                            Spacer(modifier = Modifier.width(10.dp))
                                             Box(
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .height(1.dp)
-                                                    .background(Color(0xFF2B313B))
+                                                    .background(DividerSubtle)
                                             )
                                         }
                                     }
                                     is UiRow.ChannelItem -> {
                                         val ch = row.item.channel
                                         val chKey = FavoritesStore.keyFor(ch)
-                                        val isFav = favorites.any { FavoritesStore.keyFor(it) == chKey }
+                                        val isFav = favoriteKeySet.contains(chKey)
                                         val progs = epgPrograms[ch.tvgId].orEmpty()
                                         val isMoving = movingChannelKey == chKey
                                         ChannelRowCard(
@@ -1064,7 +1165,7 @@ private fun WltvUnifiedApp(
                                             logoUrl = logoFor(ch),
                                             imageLoader = imageLoader,
                                             programs = progs,
-                                            isTvGuideMode = navMode == NavMode.TV_GUIDE,
+                                            nowMs = nowMs,
                                             isFavorite = isFav,
                                             isMoving = isMoving,
                                             onPlay = { playChannelAt(row.globalIndex) },
@@ -1089,13 +1190,12 @@ private fun WltvUnifiedApp(
             }
         }
 
-        // LAYER 3A: Detailed EPG / Program Description Modal (isolated Dialog window!)
+        // LAYER 3A: Detailed EPG Modal (loads full 50 programs on demand)
         detailChannel?.let { ch ->
             val closeFocus = remember { FocusRequester() }
             LaunchedEffect(ch) {
                 runCatching { closeFocus.requestFocus() }
             }
-            val progs = epgPrograms[ch.tvgId].orEmpty()
             Dialog(
                 onDismissRequest = { detailChannel = null },
                 properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1103,16 +1203,17 @@ private fun WltvUnifiedApp(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xBB000000))
-                        .padding(48.dp),
+                        .background(Color(0xCC000000))
+                        .padding(40.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
                         modifier = Modifier
-                            .fillMaxWidth(0.78f)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFF161B22))
-                            .padding(24.dp)
+                            .fillMaxWidth(0.75f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(BgObsidianSolid)
+                            .border(1.dp, DividerSubtle, RoundedCornerShape(14.dp))
+                            .padding(20.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1120,70 +1221,71 @@ private fun WltvUnifiedApp(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "${ch.name} — TV Guide",
-                                color = Color(0xFF4FC3F7),
-                                fontSize = 22.sp,
+                                text = "${ch.name} — Schedule",
+                                color = AccentCyan,
+                                fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold
                             )
                             Surface(
                                 onClick = { detailChannel = null },
                                 shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                                 colors = ClickableSurfaceDefaults.colors(
-                                    containerColor = Color(0xFF212936),
-                                    focusedContainerColor = Color(0xFF284B6E),
-                                    contentColor = Color.White,
-                                    focusedContentColor = Color.White
+                                    containerColor = CardSurface,
+                                    focusedContainerColor = CardFocused,
+                                    contentColor = TextPrimary,
+                                    focusedContentColor = TextPrimary
                                 ),
                                 border = ClickableSurfaceDefaults.border(
-                                    focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+                                    focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
                                 ),
                                 modifier = Modifier.focusRequester(closeFocus)
                             ) {
-                                Text("Close", color = Color.White, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                                Text("Close", color = TextPrimary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                             }
                         }
                         Spacer(modifier = Modifier.height(12.dp))
-                        if (progs.isEmpty()) {
-                            Text("No EPG data available for this channel.", color = Color.Gray)
+                        if (detailChannelFullEpg.isEmpty()) {
+                            Text("No schedule available.", color = TextSecondary)
                         } else {
+                            val nowMs = System.currentTimeMillis()
                             LazyColumn(
-                                modifier = Modifier.height(340.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                modifier = Modifier.height(360.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                itemsIndexed(progs) { _, p ->
-                                    val isFuture = p.startMs > System.currentTimeMillis()
+                                itemsIndexed(
+                                    items = detailChannelFullEpg,
+                                    key = { idx, p -> "${p.startMs}_$idx" }
+                                ) { _, p ->
+                                    val isFuture = p.startMs > nowMs
                                     Surface(
                                         onClick = {
-                                            if (isFuture) {
-                                                scheduleAutoSwitch(ch, p)
-                                            }
+                                            if (isFuture) scheduleAutoSwitch(ch, p)
                                         },
                                         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                                         colors = ClickableSurfaceDefaults.colors(
-                                            containerColor = Color(0xFF0E1117),
-                                            focusedContainerColor = Color(0xFF212936),
-                                            contentColor = Color.White,
-                                            focusedContentColor = Color.White
+                                            containerColor = CardSurface,
+                                            focusedContainerColor = CardFocused,
+                                            contentColor = TextPrimary,
+                                            focusedContentColor = TextPrimary
                                         ),
                                         border = ClickableSurfaceDefaults.border(
-                                            focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+                                            focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
                                         ),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Column(modifier = Modifier.padding(12.dp)) {
                                             Text(
-                                                text = "${formatTime(p.startMs)} - ${formatTime(p.stopMs)}   ${p.title}${if (isFuture) "  [OK: Auto-Switch]" else ""}",
-                                                color = Color.White,
-                                                fontSize = 15.sp,
+                                                text = "${formatTimeFast(p.startMs)} - ${formatTimeFast(p.stopMs)}   ${p.title}${if (isFuture) "  •  OK: Auto-Switch" else ""}",
+                                                color = TextPrimary,
+                                                fontSize = 14.sp,
                                                 fontWeight = FontWeight.SemiBold
                                             )
-                                            val cleanDesc = cleanEpgDesc(p.desc)
-                                            if (cleanDesc.isNotBlank()) {
+                                            if (p.desc.isNotBlank()) {
                                                 Spacer(modifier = Modifier.height(4.dp))
                                                 Text(
-                                                    text = cleanDesc,
-                                                    color = Color(0xFFC9D1D9),
-                                                    fontSize = 13.sp
+                                                    text = p.desc,
+                                                    color = TextSecondary,
+                                                    fontSize = 12.sp
                                                 )
                                             }
                                         }
@@ -1196,9 +1298,10 @@ private fun WltvUnifiedApp(
             }
         }
 
-        // LAYER 3B: Settings Modal (isolated Dialog window + fixed focusedContentColor!)
+        // LAYER 3B: Settings Modal
         if (showSettingsModal) {
             val closeFocus = remember { FocusRequester() }
+            var hiddenCount by remember { mutableIntStateOf(ChannelBlacklist.count(context)) }
             LaunchedEffect(Unit) {
                 runCatching { closeFocus.requestFocus() }
             }
@@ -1209,16 +1312,17 @@ private fun WltvUnifiedApp(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xBB000000))
-                        .padding(48.dp),
+                        .background(Color(0xCC000000))
+                        .padding(40.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
                         modifier = Modifier
-                            .fillMaxWidth(0.65f)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFF161B22))
-                            .padding(24.dp)
+                            .fillMaxWidth(0.62f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(BgObsidianSolid)
+                            .border(1.dp, DividerSubtle, RoundedCornerShape(14.dp))
+                            .padding(20.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1226,66 +1330,105 @@ private fun WltvUnifiedApp(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Visible Lists",
-                                color = Color(0xFF4FC3F7),
-                                fontSize = 22.sp,
+                                text = "Settings & Visible Lists",
+                                color = AccentCyan,
+                                fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold
                             )
                             Surface(
                                 onClick = { showSettingsModal = false },
                                 shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                                 colors = ClickableSurfaceDefaults.colors(
-                                    containerColor = Color(0xFF212936),
-                                    focusedContainerColor = Color(0xFF284B6E),
-                                    contentColor = Color.White,
-                                    focusedContentColor = Color.White
+                                    containerColor = CardSurface,
+                                    focusedContainerColor = CardFocused,
+                                    contentColor = TextPrimary,
+                                    focusedContentColor = TextPrimary
                                 ),
                                 border = ClickableSurfaceDefaults.border(
-                                    focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+                                    focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
                                 ),
                                 modifier = Modifier.focusRequester(closeFocus)
                             ) {
-                                Text("Done", color = Color.White, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                                Text("Done", color = TextPrimary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                             }
                         }
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Surface(
-                        onClick = {
-                            val next = !autoHideBroken
-                            autoHideBroken = next
-                            OrderStore.setAutoHideBrokenEnabled(context, next)
-                        },
-                        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
-                        colors = ClickableSurfaceDefaults.colors(
-                            containerColor = Color(0xFF0E1117),
-                            focusedContainerColor = Color(0xFF212936),
-                            contentColor = Color.White,
-                            focusedContentColor = Color.White
-                        ),
-                        border = ClickableSurfaceDefaults.border(
-                            focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
+                        Spacer(modifier = Modifier.height(12.dp))
+
                         Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = if (autoHideBroken) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
-                                contentDescription = null,
-                                tint = if (autoHideBroken) Color(0xFF81C784) else Color.Gray
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text(text = "Auto-hide unavailable channels", color = Color.White, fontSize = 16.sp)
+                            Surface(
+                                onClick = {
+                                    val next = !autoHideBroken
+                                    autoHideBroken = next
+                                    OrderStore.setAutoHideBrokenEnabled(context, next)
+                                },
+                                shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                colors = ClickableSurfaceDefaults.colors(
+                                    containerColor = CardSurface,
+                                    focusedContainerColor = CardFocused,
+                                    contentColor = TextPrimary,
+                                    focusedContentColor = TextPrimary
+                                ),
+                                border = ClickableSurfaceDefaults.border(
+                                    focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = if (autoHideBroken) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                        contentDescription = null,
+                                        tint = if (autoHideBroken) AccentEmerald else TextSecondary
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(text = "Auto-hide unavailable channels", color = TextPrimary, fontSize = 14.sp)
+                                }
+                            }
+
+                            if (hiddenCount > 0) {
+                                Surface(
+                                    onClick = {
+                                        ChannelBlacklist.clearAll(context)
+                                        hiddenCount = 0
+                                        Toast.makeText(context, "Restored hidden channels (restart app to reload)", Toast.LENGTH_SHORT).show()
+                                    },
+                                    shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                    colors = ClickableSurfaceDefaults.colors(
+                                        containerColor = CardSurface,
+                                        focusedContainerColor = CardFocused,
+                                        contentColor = TextPrimary,
+                                        focusedContentColor = TextPrimary
+                                    ),
+                                    border = ClickableSurfaceDefaults.border(
+                                        focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Default.Restore, contentDescription = null, tint = AccentOrange)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(text = "Restore ($hiddenCount)", color = TextPrimary, fontSize = 14.sp)
+                                    }
+                                }
+                            }
                         }
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    LazyColumn(
-                        modifier = Modifier.height(290.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                            itemsIndexed(allRemoteLists) { _, list ->
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        LazyColumn(
+                            modifier = Modifier.height(290.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            itemsIndexed(
+                                items = allRemoteLists,
+                                key = { _, l -> l.id }
+                            ) { _, list ->
                                 val enabled = enabledListIds.contains(list.id)
                                 Surface(
                                     onClick = {
@@ -1293,31 +1436,31 @@ private fun WltvUnifiedApp(
                                         if (enabled) next.remove(list.id) else next.add(list.id)
                                         enabledListIds = next
                                         OrderStore.saveEnabledListIds(context, next)
-                                        statusLabel = "All Channels (${unifiedChannels.count { next.contains(it.listId) }})"
+                                        statusLabel = "Channels (${unifiedChannels.count { next.contains(it.listId) }})"
                                     },
                                     shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                                     colors = ClickableSurfaceDefaults.colors(
-                                        containerColor = Color(0xFF0E1117),
-                                        focusedContainerColor = Color(0xFF212936),
-                                        contentColor = Color.White,
-                                        focusedContentColor = Color.White
+                                        containerColor = CardSurface,
+                                        focusedContainerColor = CardFocused,
+                                        contentColor = TextPrimary,
+                                        focusedContentColor = TextPrimary
                                     ),
                                     border = ClickableSurfaceDefaults.border(
-                                        focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+                                        focusedBorder = Border(BorderStroke(2.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
                                     ),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(12.dp),
+                                        modifier = Modifier.padding(11.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Icon(
                                             imageVector = if (enabled) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
                                             contentDescription = null,
-                                            tint = if (enabled) Color(0xFF4FC3F7) else Color.Gray
+                                            tint = if (enabled) AccentCyan else TextSecondary
                                         )
                                         Spacer(modifier = Modifier.width(12.dp))
-                                        Text(text = list.name, color = Color.White, fontSize = 16.sp)
+                                        Text(text = list.name, color = TextPrimary, fontSize = 15.sp)
                                     }
                                 }
                             }
@@ -1336,27 +1479,27 @@ private fun ProgramTimeProgressRow(prog: EpgProgram, nowMs: Long) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 3.dp),
+            .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
-            text = formatTime(prog.startMs),
-            color = Color(0xFF8B949E),
+            text = formatTimeFast(prog.startMs),
+            color = TextSecondary,
             fontSize = 11.sp
         )
         LinearProgressIndicator(
             progress = { progress },
-            color = Color(0xFF4FC3F7),
-            trackColor = Color(0xFF30363D),
+            color = AccentCyan,
+            trackColor = DividerSubtle,
             modifier = Modifier
                 .weight(1f)
-                .height(4.dp)
+                .height(3.dp)
                 .clip(RoundedCornerShape(2.dp))
         )
         Text(
-            text = formatTime(prog.stopMs),
-            color = Color(0xFF8B949E),
+            text = formatTimeFast(prog.stopMs),
+            color = TextSecondary,
             fontSize = 11.sp
         )
     }
@@ -1365,13 +1508,13 @@ private fun ProgramTimeProgressRow(prog: EpgProgram, nowMs: Long) {
 private fun listBadgeFor(listId: String): Pair<ImageVector, Color> {
     val id = listId.lowercase()
     return when {
-        id == "_dtt_kodi" -> Icons.Default.Tv to Color(0xFF4FC3F7)
-        id.contains("regional") -> Icons.Default.Public to Color(0xFF81C784)
-        id.contains("pluto") -> Icons.Default.Movie to Color(0xFFFFD54F)
-        id.contains("samsung") -> Icons.Default.LiveTv to Color(0xFF64B5F6)
-        id.contains("rakuten") -> Icons.Default.Movie to Color(0xFFE57373)
-        id.contains("radio") -> Icons.Default.Radio to Color(0xFFBA68C8)
-        else -> Icons.Default.LiveTv to Color(0xFF90CAF9)
+        id == "_dtt_kodi" -> Icons.Default.Tv to AccentCyan
+        id.contains("regional") -> Icons.Default.Public to AccentEmerald
+        id.contains("pluto") -> Icons.Default.Movie to AccentGold
+        id.contains("samsung") -> Icons.Default.LiveTv to Color(0xFF60A5FA)
+        id.contains("rakuten") -> Icons.Default.Movie to Color(0xFFF87171)
+        id.contains("radio") -> Icons.Default.Radio to Color(0xFFC084FC)
+        else -> Icons.Default.LiveTv to Color(0xFF93C5FD)
     }
 }
 
@@ -1390,24 +1533,28 @@ private fun SpecialFeaturePill(
         onClick = onClick,
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) accent.copy(alpha = 0.25f) else Color(0xCC1C2430),
-            focusedContainerColor = accent.copy(alpha = 0.35f),
-            contentColor = Color.White
+            containerColor = if (selected) accent.copy(alpha = 0.22f) else CardSurface,
+            focusedContainerColor = accent.copy(alpha = 0.32f),
+            contentColor = TextPrimary,
+            focusedContentColor = TextPrimary
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, accent.copy(alpha = 0.45f)), shape = RoundedCornerShape(10.dp)),
+            border = Border(BorderStroke(1.dp, accent.copy(alpha = 0.35f)), shape = RoundedCornerShape(10.dp)),
             focusedBorder = Border(BorderStroke(2.dp, accent), shape = RoundedCornerShape(10.dp))
         ),
         modifier = modifier
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
         ) {
-            Icon(imageVector = icon, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-            Text(text = sub, fontSize = 10.sp, color = accent)
+            Icon(imageVector = icon, contentDescription = null, tint = accent, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Column {
+                Text(text = label, color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text(text = sub, fontSize = 10.sp, color = accent)
+            }
         }
     }
 }
@@ -1425,59 +1572,64 @@ private fun SidebarListItem(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
-    val borderColor = if (isMoving) Color(0xFFFFB74D) else Color(0xFF4FC3F7)
+    val context = LocalContext.current
+    val borderColor = if (isMoving) AccentOrange else AccentCyan
     Surface(
         onClick = onClick,
         onLongClick = onLongClick,
         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = when {
-                isMoving -> Color(0xFF4A3219)
-                selected -> Color(0xFF1F3A52)
-                else -> Color(0xCC161B22)
+                isMoving -> Color(0xFF3E2712)
+                selected -> CardSelected
+                else -> CardSurface
             },
-            focusedContainerColor = Color(0xFF284B6E),
-            contentColor = Color.White,
-            focusedContentColor = Color.White
+            focusedContainerColor = CardFocused,
+            contentColor = TextPrimary,
+            focusedContentColor = TextPrimary
         ),
         border = ClickableSurfaceDefaults.border(
-            border = if (isMoving) Border(BorderStroke(2.dp, Color(0xFFFFB74D)), shape = RoundedCornerShape(8.dp)) else Border.None,
-            focusedBorder = Border(BorderStroke(2.dp, borderColor), shape = RoundedCornerShape(8.dp))
+            border = if (isMoving) Border(BorderStroke(2.dp, AccentOrange), shape = RoundedCornerShape(8.dp)) else Border.None,
+            focusedBorder = Border(BorderStroke(1.5.dp, borderColor), shape = RoundedCornerShape(8.dp))
         ),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
-                    .size(26.dp)
+                    .size(24.dp)
                     .clip(CircleShape)
-                    .background(badgeColor.copy(alpha = 0.18f)),
+                    .background(badgeColor.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center
             ) {
                 if (logoUrl != null) {
                     AsyncImage(
-                        model = LogoCache.lowResRequest(LocalContext.current, logoUrl),
+                        model = LogoCache.lowResRequest(context, logoUrl),
                         imageLoader = imageLoader,
                         contentDescription = label,
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
                     )
                 } else {
                     Icon(
                         imageVector = fallbackIcon,
                         contentDescription = null,
                         tint = badgeColor,
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(14.dp)
                     )
                 }
             }
             Spacer(modifier = Modifier.width(10.dp))
             Text(
                 text = label,
-                fontSize = 14.sp,
+                color = TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -1492,7 +1644,7 @@ private fun ChannelRowCard(
     logoUrl: String,
     imageLoader: coil.ImageLoader,
     programs: List<EpgProgram>,
-    isTvGuideMode: Boolean,
+    nowMs: Long,
     isFavorite: Boolean,
     isMoving: Boolean,
     onPlay: () -> Unit,
@@ -1500,10 +1652,14 @@ private fun ChannelRowCard(
     onInfo: () -> Unit,
     onToggleFavorite: () -> Unit
 ) {
-    val nowMs = System.currentTimeMillis()
-    val currentProg = programs.firstOrNull { nowMs in it.startMs..it.stopMs } ?: programs.firstOrNull()
-    val nextProg = programs.firstOrNull { it.startMs > (currentProg?.startMs ?: nowMs) }
-    val borderColor = if (isMoving) Color(0xFFFFB74D) else Color(0xFF4FC3F7)
+    val context = LocalContext.current
+    val currentProg = remember(programs, nowMs / 60_000L) {
+        programs.firstOrNull { nowMs in it.startMs..it.stopMs } ?: programs.firstOrNull()
+    }
+    val nextProg = remember(programs, currentProg) {
+        programs.firstOrNull { it.startMs > (currentProg?.startMs ?: nowMs) }
+    }
+    val borderColor = if (isMoving) AccentOrange else AccentCyan
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1515,61 +1671,61 @@ private fun ChannelRowCard(
             onLongClick = onLongClick,
             shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
             colors = ClickableSurfaceDefaults.colors(
-                containerColor = if (isMoving) Color(0xFF4A3219) else Color(0xCC161B22),
-                focusedContainerColor = Color(0xFF212936),
-                contentColor = Color.White,
-                focusedContentColor = Color.White
+                containerColor = if (isMoving) Color(0xFF3E2712) else CardSurface,
+                focusedContainerColor = CardFocused,
+                contentColor = TextPrimary,
+                focusedContentColor = TextPrimary
             ),
             border = ClickableSurfaceDefaults.border(
-                border = if (isMoving) Border(BorderStroke(2.dp, Color(0xFFFFB74D)), shape = RoundedCornerShape(10.dp)) else Border.None,
-                focusedBorder = Border(BorderStroke(2.dp, borderColor), shape = RoundedCornerShape(10.dp))
+                border = if (isMoving) Border(BorderStroke(2.dp, AccentOrange), shape = RoundedCornerShape(10.dp)) else Border.None,
+                focusedBorder = Border(BorderStroke(1.5.dp, borderColor), shape = RoundedCornerShape(10.dp))
             ),
             modifier = Modifier.weight(1f)
         ) {
             Row(
-                modifier = Modifier.padding(12.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (logoUrl.isNotBlank()) {
                     AsyncImage(
-                        model = LogoCache.lowResRequest(LocalContext.current, logoUrl),
+                        model = LogoCache.lowResRequest(context, logoUrl),
                         imageLoader = imageLoader,
                         contentDescription = channel.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .size(48.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xFF0E1117))
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BgObsidianSolid)
+                            .padding(3.dp)
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
                 } else {
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xFF0E1117)),
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BgObsidianSolid),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.Tv, contentDescription = null, tint = Color(0xFF4FC3F7))
+                        Icon(Icons.Default.Tv, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(20.dp))
                     }
-                    Spacer(modifier = Modifier.width(12.dp))
                 }
+                Spacer(modifier = Modifier.width(12.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (channel.tvgChNo.isNotBlank()) {
                             Text(
                                 text = channel.tvgChNo,
-                                color = Color(0xFF4FC3F7),
-                                fontSize = 14.sp,
+                                color = AccentCyan,
+                                fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(end = 8.dp)
                             )
                         }
                         Text(
                             text = channel.name,
-                            color = Color.White,
-                            fontSize = 16.sp,
+                            color = TextPrimary,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -1577,8 +1733,8 @@ private fun ChannelRowCard(
                         if (channel.group.isNotBlank()) {
                             Text(
                                 text = "  •  ${channel.group}",
-                                color = Color(0xFF8B949E),
-                                fontSize = 12.sp,
+                                color = TextSecondary,
+                                fontSize = 11.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1587,29 +1743,29 @@ private fun ChannelRowCard(
 
                     if (currentProg != null && currentProg.title.isNotBlank()) {
                         Text(
-                            text = "Now: ${currentProg.title}",
-                            color = Color(0xFFC9D1D9),
+                            text = currentProg.title,
+                            color = Color(0xFFE2E8F0),
                             fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         ProgramTimeProgressRow(currentProg, nowMs)
-                        val cleanDesc = cleanEpgDesc(currentProg.desc)
-                        if (cleanDesc.isNotBlank()) {
+                        if (currentProg.desc.isNotBlank()) {
                             Text(
-                                text = cleanDesc,
-                                color = Color(0xFF9BA3AF),
-                                fontSize = 12.sp,
-                                maxLines = 5,
+                                text = currentProg.desc,
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                     if (nextProg != null && nextProg.title.isNotBlank()) {
                         Text(
-                            text = "Next (${formatTime(nextProg.startMs)}): ${nextProg.title}",
-                            color = Color(0xFF8B949E),
-                            fontSize = 12.sp,
+                            text = "Next (${formatTimeFast(nextProg.startMs)}): ${nextProg.title}",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -1619,14 +1775,14 @@ private fun ChannelRowCard(
                 if (currentProg != null && currentProg.icon.isNotBlank()) {
                     Spacer(modifier = Modifier.width(10.dp))
                     AsyncImage(
-                        model = LogoCache.lowResRequest(LocalContext.current, currentProg.icon),
+                        model = LogoCache.lowResRequest(context, currentProg.icon),
                         imageLoader = imageLoader,
                         contentDescription = currentProg.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
-                            .size(width = 64.dp, height = 84.dp)
+                            .size(width = 52.dp, height = 68.dp)
                             .clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xFF0E1117))
+                            .background(BgObsidianSolid)
                     )
                 }
             }
@@ -1637,17 +1793,17 @@ private fun ChannelRowCard(
                 onClick = onInfo,
                 shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
                 colors = ClickableSurfaceDefaults.colors(
-                    containerColor = Color(0xCC161B22),
-                    focusedContainerColor = Color(0xFF284B6E),
-                    contentColor = Color.White,
-                    focusedContentColor = Color.White
+                    containerColor = CardSurface,
+                    focusedContainerColor = CardFocused,
+                    contentColor = TextPrimary,
+                    focusedContentColor = TextPrimary
                 ),
                 border = ClickableSurfaceDefaults.border(
-                    focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(10.dp))
+                    focusedBorder = Border(BorderStroke(1.5.dp, AccentCyan), shape = RoundedCornerShape(10.dp))
                 )
             ) {
-                Box(modifier = Modifier.padding(12.dp), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Default.Info, contentDescription = "Info", modifier = Modifier.size(20.dp))
+                Box(modifier = Modifier.padding(11.dp), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Info, contentDescription = "Info", modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -1656,20 +1812,21 @@ private fun ChannelRowCard(
             onClick = onToggleFavorite,
             shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
             colors = ClickableSurfaceDefaults.colors(
-                containerColor = Color(0xCC161B22),
-                focusedContainerColor = Color(0xFF284B6E),
-                contentColor = Color.White
+                containerColor = CardSurface,
+                focusedContainerColor = CardFocused,
+                contentColor = TextPrimary,
+                focusedContentColor = TextPrimary
             ),
             border = ClickableSurfaceDefaults.border(
-                focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(10.dp))
+                focusedBorder = Border(BorderStroke(1.5.dp, AccentCyan), shape = RoundedCornerShape(10.dp))
             )
         ) {
-            Box(modifier = Modifier.padding(12.dp), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.padding(11.dp), contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = if (isFavorite) Icons.Default.Star else Icons.Outlined.StarBorder,
                     contentDescription = "Favorite",
-                    tint = if (isFavorite) Color(0xFFFFD54F) else Color(0xFF8B949E),
-                    modifier = Modifier.size(20.dp)
+                    tint = if (isFavorite) AccentGold else TextSecondary,
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
@@ -1701,18 +1858,19 @@ private fun TvGuideTimelineGrid(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Top Focus Banner with program poster/image, full info & progress bar
+        // Top Focus Banner
         focusedProgram?.let { fp ->
             val fCh = focusedChannel
             val posterUrl = fp.icon.ifBlank { fCh?.let { logoFor(it) }.orEmpty() }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(116.dp)
-                    .padding(bottom = 10.dp)
+                    .height(108.dp)
+                    .padding(bottom = 8.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xDD161B22))
-                    .padding(12.dp),
+                    .background(CardSurface)
+                    .border(1.dp, DividerSubtle, RoundedCornerShape(10.dp))
+                    .padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (posterUrl.isNotBlank()) {
@@ -1722,29 +1880,28 @@ private fun TvGuideTimelineGrid(
                         contentDescription = fp.title,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .size(86.dp)
+                            .size(76.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF0E1117))
+                            .background(BgObsidianSolid)
                     )
-                    Spacer(modifier = Modifier.width(14.dp))
+                    Spacer(modifier = Modifier.width(12.dp))
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "${fCh?.name ?: ""}  •  ${fp.title}",
-                        color = Color(0xFF4FC3F7),
-                        fontSize = 16.sp,
+                        color = AccentCyan,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     ProgramTimeProgressRow(fp, nowMs)
-                    val cleanDesc = cleanEpgDesc(fp.desc)
-                    if (cleanDesc.isNotBlank()) {
+                    if (fp.desc.isNotBlank()) {
                         Text(
-                            text = cleanDesc,
-                            color = Color(0xFFC9D1D9),
-                            fontSize = 12.sp,
-                            maxLines = 4,
+                            text = fp.desc,
+                            color = TextPrimary,
+                            fontSize = 11.sp,
+                            maxLines = 3,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -1756,35 +1913,35 @@ private fun TvGuideTimelineGrid(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 8.dp),
+                .padding(bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = "Channel",
-                color = Color(0xFF8B949E),
-                fontSize = 13.sp,
+                color = TextSecondary,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.width(190.dp)
+                modifier = Modifier.width(176.dp)
             )
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .horizontalScroll(sharedHScroll),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                for (slotIdx in 0..9) {
+                for (slotIdx in 0..6) {
                     val slotStart = baseSlotMs + slotIdx * halfHourMs
                     Box(
                         modifier = Modifier
-                            .width(180.dp)
+                            .width(170.dp)
                             .clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xFF1F2633))
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .background(CardSurface)
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            text = if (slotIdx == 0) "Now (${formatTime(slotStart)})" else formatTime(slotStart),
-                            color = if (slotIdx == 0) Color(0xFF4FC3F7) else Color(0xFFC9D1D9),
-                            fontSize = 12.sp,
+                            text = if (slotIdx == 0) "Now (${formatTimeFast(slotStart)})" else formatTimeFast(slotStart),
+                            color = if (slotIdx == 0) AccentCyan else TextPrimary,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -1792,16 +1949,19 @@ private fun TvGuideTimelineGrid(
             }
         }
 
-        // Channel + synchronized horizontal EPG schedule rows
+        // Channel + synchronized horizontal EPG schedule rows (capped to 4 items per row for 60fps)
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            itemsIndexed(channels) { _, row ->
+            itemsIndexed(
+                items = channels,
+                key = { _, r -> r.stableKey }
+            ) { _, row ->
                 val ch = row.item.channel
-                val progs = epgPrograms[ch.tvgId].orEmpty()
+                val progs = epgPrograms[ch.tvgId].orEmpty().take(4)
                 val logo = logoFor(ch)
 
                 Row(
@@ -1812,17 +1972,17 @@ private fun TvGuideTimelineGrid(
                         onClick = { onPlay(row.globalIndex) },
                         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                         colors = ClickableSurfaceDefaults.colors(
-                            containerColor = Color(0xCC161B22),
-                            focusedContainerColor = Color(0xFF284B6E),
-                            contentColor = Color.White,
-                            focusedContentColor = Color.White
+                            containerColor = CardSurface,
+                            focusedContainerColor = CardFocused,
+                            contentColor = TextPrimary,
+                            focusedContentColor = TextPrimary
                         ),
                         border = ClickableSurfaceDefaults.border(
-                            focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+                            focusedBorder = Border(BorderStroke(1.5.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
                         ),
                         modifier = Modifier
-                            .width(182.dp)
-                            .height(74.dp)
+                            .width(168.dp)
+                            .height(66.dp)
                             .onFocusChanged {
                                 if (it.isFocused) {
                                     focusedChannel = ch
@@ -1842,14 +2002,14 @@ private fun TvGuideTimelineGrid(
                                     imageLoader = imageLoader,
                                     contentDescription = ch.name,
                                     contentScale = ContentScale.Fit,
-                                    modifier = Modifier.size(34.dp)
+                                    modifier = Modifier.size(30.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                             }
                             Text(
                                 text = ch.name,
-                                color = Color.White,
-                                fontSize = 13.sp,
+                                color = TextPrimary,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
@@ -1859,32 +2019,31 @@ private fun TvGuideTimelineGrid(
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    // Shared horizontalScroll keeps ALL channel rows aligned to the time header!
                     Row(
                         modifier = Modifier
                             .weight(1f)
                             .horizontalScroll(sharedHScroll),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         for (p in progs) {
                             val isCurrent = nowMs in p.startMs..p.stopMs
-                            val durMin = ((p.stopMs - p.startMs) / 60_000L).coerceIn(20L, 180L)
-                            val cardWidth = (durMin * 6f).coerceIn(180f, 540f).dp
+                            val durMin = ((p.stopMs - p.startMs) / 60_000L).coerceIn(25L, 120L)
+                            val cardWidth = (durMin * 4.5f).coerceIn(170f, 380f).dp
                             Surface(
                                 onClick = { onScheduleProgram(ch, p) },
                                 shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                                 colors = ClickableSurfaceDefaults.colors(
-                                    containerColor = if (isCurrent) Color(0xFF1F3A52) else Color(0xCC161B22),
-                                    focusedContainerColor = Color(0xFF284B6E),
-                                    contentColor = Color.White,
-                                    focusedContentColor = Color.White
+                                    containerColor = if (isCurrent) CardSelected else CardSurface,
+                                    focusedContainerColor = CardFocused,
+                                    contentColor = TextPrimary,
+                                    focusedContentColor = TextPrimary
                                 ),
                                 border = ClickableSurfaceDefaults.border(
-                                    focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+                                    focusedBorder = Border(BorderStroke(1.5.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
                                 ),
                                 modifier = Modifier
                                     .width(cardWidth)
-                                    .height(74.dp)
+                                    .height(66.dp)
                                     .onFocusChanged {
                                         if (it.isFocused) {
                                             focusedChannel = ch
@@ -1899,15 +2058,15 @@ private fun TvGuideTimelineGrid(
                                     verticalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(
-                                        text = "${formatTime(p.startMs)} - ${formatTime(p.stopMs)}",
-                                        color = if (isCurrent) Color(0xFF4FC3F7) else Color(0xFF8B949E),
-                                        fontSize = 11.sp,
+                                        text = "${formatTimeFast(p.startMs)} - ${formatTimeFast(p.stopMs)}",
+                                        color = if (isCurrent) AccentCyan else TextSecondary,
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
                                         text = p.title,
-                                        color = Color.White,
-                                        fontSize = 13.sp,
+                                        color = TextPrimary,
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -1916,23 +2075,12 @@ private fun TvGuideTimelineGrid(
                                         val progFrac = ((nowMs - p.startMs).toFloat() / (p.stopMs - p.startMs).coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
                                         LinearProgressIndicator(
                                             progress = { progFrac },
-                                            color = Color(0xFF4FC3F7),
-                                            trackColor = Color(0xFF30363D),
+                                            color = AccentCyan,
+                                            trackColor = DividerSubtle,
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .height(3.dp)
+                                                .height(2.5.dp)
                                         )
-                                    } else {
-                                        val cleanDesc = cleanEpgDesc(p.desc)
-                                        if (cleanDesc.isNotBlank()) {
-                                            Text(
-                                                text = cleanDesc,
-                                                color = Color(0xFF9BA3AF),
-                                                fontSize = 11.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
                                     }
                                 }
                             }
@@ -1944,11 +2092,13 @@ private fun TvGuideTimelineGrid(
     }
 }
 
-private fun cleanEpgDesc(desc: String): String {
-    return desc.replace(Regex("(?i)\\s*[-–]?\\s*\\bepg\\s+by\\s+[^\\n\\r]*"), "").trim()
-}
+private val sharedCalendar: ThreadLocal<Calendar> = ThreadLocal.withInitial { Calendar.getInstance() }
 
-private fun formatTime(ms: Long): String {
+private fun formatTimeFast(ms: Long): String {
     if (ms <= 0L) return "--:--"
-    return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
+    val cal = sharedCalendar.get()!!
+    cal.timeInMillis = ms
+    val h = cal.get(Calendar.HOUR_OF_DAY)
+    val m = cal.get(Calendar.MINUTE)
+    return "%02d:%02d".format(h, m)
 }

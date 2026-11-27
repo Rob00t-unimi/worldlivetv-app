@@ -276,8 +276,8 @@ def _ensure_epg_cache() -> str:
     return epg_cache
 
 
-def fetch_epg_data(channel_ids_json: str, max_per_channel: int = 10) -> str:
-    """Downloads wltv.xz EPG and returns both channel icons and upcoming programs as JSON."""
+def fetch_epg_data(channel_ids_json: str, max_per_channel: int = 6) -> str:
+    """Downloads wltv.xz EPG and returns channel icons + upcoming programs (next 4h) as compact JSON."""
     init()
     wanted = set(json.loads(channel_ids_json))
     if not wanted:
@@ -285,6 +285,7 @@ def fetch_epg_data(channel_ids_json: str, max_per_channel: int = 10) -> str:
 
     epg_cache = _ensure_epg_cache()
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    horizon_ms = now_ms + (4 * 3600 * 1000)
     icons = {}
     programs = {}
 
@@ -301,11 +302,11 @@ def fetch_epg_data(channel_ids_json: str, max_per_channel: int = 10) -> str:
         elif elem.tag == "programme":
             ch_id = elem.attrib.get("channel", "")
             if ch_id in wanted:
-                start_ms = _parse_xmltv_time(elem.attrib.get("start", ""))
                 stop_ms = _parse_xmltv_time(elem.attrib.get("stop", ""))
                 if stop_ms > now_ms:
+                    start_ms = _parse_xmltv_time(elem.attrib.get("start", ""))
                     lst = programs.setdefault(ch_id, [])
-                    if len(lst) < max_per_channel:
+                    if len(lst) < max_per_channel and (start_ms < horizon_ms or len(lst) < 2):
                         title_el = elem.find("title")
                         desc_el = elem.find("desc")
                         icon_el = elem.find("icon")
@@ -320,6 +321,39 @@ def fetch_epg_data(channel_ids_json: str, max_per_channel: int = 10) -> str:
                         })
             elem.clear()
     return json.dumps({"icons": icons, "programs": programs})
+
+
+def fetch_channel_full_epg(tvg_id: str, max_items: int = 50) -> str:
+    """Returns full upcoming EPG schedule for a single channel on demand from cached XML."""
+    init()
+    if not tvg_id:
+        return "[]"
+    epg_cache = _ensure_epg_cache()
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    out = []
+    for _, elem in ET.iterparse(epg_cache, events=("end",)):
+        if elem.tag == "programme":
+            if elem.attrib.get("channel", "") == tvg_id:
+                stop_ms = _parse_xmltv_time(elem.attrib.get("stop", ""))
+                if stop_ms > now_ms:
+                    start_ms = _parse_xmltv_time(elem.attrib.get("start", ""))
+                    title_el = elem.find("title")
+                    desc_el = elem.find("desc")
+                    icon_el = elem.find("icon")
+                    raw_desc = desc_el.text if desc_el is not None and desc_el.text else ""
+                    clean_desc = re.sub(r"(?i)\s*[-–]?\s*\bepg\s+by\s+[^\n\r]*", "", raw_desc).strip()
+                    out.append({
+                        "title": title_el.text if title_el is not None and title_el.text else "",
+                        "desc": clean_desc,
+                        "icon": icon_el.attrib.get("src", "") if icon_el is not None else "",
+                        "startMs": start_ms,
+                        "stopMs": stop_ms,
+                    })
+                    if len(out) >= max_items:
+                        elem.clear()
+                        break
+            elem.clear()
+    return json.dumps(out)
 
 
 def fetch_epg_programs(channel_ids_json: str, max_per_channel: int = 20) -> str:
