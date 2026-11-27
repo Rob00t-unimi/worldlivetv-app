@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,6 +29,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -126,9 +128,9 @@ private val AccentCyan = Color(0xFF38BDF8)
 private val AccentGold = Color(0xFFFBBF24)
 private val AccentEmerald = Color(0xFF34D399)
 private val AccentOrange = Color(0xFFFB923C)
-private val TextPrimary = Color(0xFFF3F4F6)
-private val TextSecondary = Color(0xFF9CA3AF)
-private val DividerSubtle = Color(0x1FFFFFFF)
+private val TextPrimary = Color(0xFFF8FAFC)
+private val TextSecondary = Color(0xFFB8C4D4)
+private val DividerSubtle = Color(0x28FFFFFF)
 
 @Immutable
 data class UnifiedChannel(
@@ -495,9 +497,10 @@ private fun WltvUnifiedApp(
                 epgPrograms = cachedEpg.programs
             }
 
-            // If cache is valid and fresh (< 6 hours), skip heavy network M3U8 + XMLTV parsing!
+            // If cache is valid and fresh (< 6 hours) and already has >5 EPG items per channel, skip heavy network M3U8 + XMLTV parsing!
             val fresh = withContext(Dispatchers.IO) { LocalDataCache.isCacheFresh(context, 6) }
-            if (fresh && cachedLists.isNotEmpty() && cachedChannels.isNotEmpty() && cachedEpg != null) {
+            val hasExtendedEpg = (cachedEpg?.programs?.values?.maxOfOrNull { it.size } ?: 0) > 5
+            if (fresh && cachedLists.isNotEmpty() && cachedChannels.isNotEmpty() && cachedEpg != null && hasExtendedEpg) {
                 return@LaunchedEffect
             }
         } else {
@@ -550,7 +553,7 @@ private fun WltvUnifiedApp(
                 finalUnified.mapNotNull { it.channel.tvgId.takeIf(String::isNotBlank) }.distinct()
             }
             if (tvgIds.isNotEmpty()) {
-                val bundle = runCatching { WltvBridge.fetchEpgData(context, tvgIds, 5) }.getOrNull()
+                val bundle = runCatching { WltvBridge.fetchEpgData(context, tvgIds, 16) }.getOrNull()
                 if (bundle != null) {
                     epgIcons = bundle.icons
                     epgPrograms = bundle.programs
@@ -714,7 +717,7 @@ private fun WltvUnifiedApp(
                     .clip(RoundedCornerShape(14.dp))
                     .background(BgObsidianGlass)
                     .border(1.dp, DividerSubtle, RoundedCornerShape(14.dp))
-                    .padding(16.dp),
+                    .padding(18.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (logo.isNotBlank()) {
@@ -724,12 +727,12 @@ private fun WltvUnifiedApp(
                         contentDescription = ch.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .size(54.dp)
+                            .size(58.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(CardSurface)
                             .padding(4.dp)
                     )
-                    Spacer(modifier = Modifier.width(16.dp))
+                    Spacer(modifier = Modifier.width(18.dp))
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -737,39 +740,46 @@ private fun WltvUnifiedApp(
                             Text(
                                 text = ch.tvgChNo,
                                 color = AccentCyan,
-                                fontSize = 16.sp,
+                                fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(end = 8.dp)
+                                modifier = Modifier.padding(end = 10.dp)
                             )
                         }
                         Text(
                             text = ch.name,
                             color = TextPrimary,
-                            fontSize = 19.sp,
+                            fontSize = 22.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                     if (displayedProg != null && displayedProg.title.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(2.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = displayedProg.title,
                             color = AccentCyan,
-                            fontSize = 14.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                         ProgramTimeProgressRow(displayedProg, nowMs)
                         if (displayedProg.desc.isNotBlank()) {
-                            Text(
-                                text = displayedProg.desc,
-                                color = TextSecondary,
-                                fontSize = 12.sp,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 180.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                Text(
+                                    text = displayedProg.desc,
+                                    color = TextPrimary,
+                                    fontSize = 14.sp,
+                                    lineHeight = 20.sp
+                                )
+                            }
                         }
                     }
                 }
@@ -1339,19 +1349,20 @@ private fun WltvUnifiedApp(
                                         ),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Column(modifier = Modifier.padding(12.dp)) {
+                                        Column(modifier = Modifier.padding(14.dp)) {
                                             Text(
                                                 text = "${formatTimeFast(p.startMs)} - ${formatTimeFast(p.stopMs)}   ${p.title}${if (isFuture) "  •  OK: Auto-Switch" else ""}",
                                                 color = TextPrimary,
-                                                fontSize = 14.sp,
+                                                fontSize = 15.sp,
                                                 fontWeight = FontWeight.SemiBold
                                             )
                                             if (p.desc.isNotBlank()) {
-                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Spacer(modifier = Modifier.height(6.dp))
                                                 Text(
                                                     text = p.desc,
                                                     color = TextSecondary,
-                                                    fontSize = 12.sp
+                                                    fontSize = 13.sp,
+                                                    lineHeight = 18.sp
                                                 )
                                             }
                                         }
@@ -1569,14 +1580,15 @@ private fun ProgramTimeProgressRow(prog: EpgProgram, nowMs: Long) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp),
+            .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text(
             text = formatTimeFast(prog.startMs),
             color = TextSecondary,
-            fontSize = 11.sp
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium
         )
         LinearProgressIndicator(
             progress = { progress },
@@ -1584,13 +1596,14 @@ private fun ProgramTimeProgressRow(prog: EpgProgram, nowMs: Long) {
             trackColor = DividerSubtle,
             modifier = Modifier
                 .weight(1f)
-                .height(3.dp)
+                .height(4.dp)
                 .clip(RoundedCornerShape(2.dp))
         )
         Text(
             text = formatTimeFast(prog.stopMs),
             color = TextSecondary,
-            fontSize = 11.sp
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium
         )
     }
 }
@@ -1685,7 +1698,7 @@ private fun SidebarListItem(
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -1718,7 +1731,7 @@ private fun SidebarListItem(
             Text(
                 text = label,
                 color = TextPrimary,
-                fontSize = 13.sp,
+                fontSize = 14.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1773,7 +1786,7 @@ private fun ChannelRowCard(
             modifier = Modifier.weight(1f)
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (logoUrl.isNotBlank()) {
@@ -1783,7 +1796,7 @@ private fun ChannelRowCard(
                         contentDescription = channel.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(46.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(BgObsidianSolid)
                             .padding(3.dp)
@@ -1791,7 +1804,7 @@ private fun ChannelRowCard(
                 } else {
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(46.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(BgObsidianSolid),
                         contentAlignment = Alignment.Center
@@ -1799,7 +1812,7 @@ private fun ChannelRowCard(
                         Icon(Icons.Default.Tv, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(20.dp))
                     }
                 }
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(14.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1807,7 +1820,7 @@ private fun ChannelRowCard(
                             Text(
                                 text = channel.tvgChNo,
                                 color = AccentCyan,
-                                fontSize = 13.sp,
+                                fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(end = 8.dp)
                             )
@@ -1815,7 +1828,7 @@ private fun ChannelRowCard(
                         Text(
                             text = channel.name,
                             color = TextPrimary,
-                            fontSize = 15.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -1824,7 +1837,7 @@ private fun ChannelRowCard(
                             Text(
                                 text = "  •  ${channel.group}",
                                 color = TextSecondary,
-                                fontSize = 11.sp,
+                                fontSize = 13.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1832,10 +1845,11 @@ private fun ChannelRowCard(
                     }
 
                     if (currentProg != null && currentProg.title.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(3.dp))
                         Text(
                             text = currentProg.title,
                             color = Color(0xFFE2E8F0),
-                            fontSize = 13.sp,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -1845,7 +1859,8 @@ private fun ChannelRowCard(
                             Text(
                                 text = currentProg.desc,
                                 color = TextSecondary,
-                                fontSize = 11.sp,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1955,12 +1970,12 @@ private fun TvGuideTimelineGrid(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(108.dp)
-                    .padding(bottom = 8.dp)
+                    .heightIn(min = 118.dp, max = 156.dp)
+                    .padding(bottom = 10.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(CardSurface)
                     .border(1.dp, DividerSubtle, RoundedCornerShape(10.dp))
-                    .padding(10.dp),
+                    .padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (posterUrl.isNotBlank()) {
@@ -1970,17 +1985,17 @@ private fun TvGuideTimelineGrid(
                         contentDescription = fp.title,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .size(76.dp)
+                            .size(82.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(BgObsidianSolid)
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(14.dp))
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "${fCh?.name ?: ""}  •  ${fp.title}",
                         color = AccentCyan,
-                        fontSize = 15.sp,
+                        fontSize = 17.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1990,8 +2005,9 @@ private fun TvGuideTimelineGrid(
                         Text(
                             text = fp.desc,
                             color = TextPrimary,
-                            fontSize = 11.sp,
-                            maxLines = 3,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            maxLines = 4,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -1999,39 +2015,39 @@ private fun TvGuideTimelineGrid(
             }
         }
 
-        // Synchronized Time Slot Header
+        // Synchronized Time Slot Header (12 hours = 24 half-hour slots)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 6.dp),
+                .padding(bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = "Channel",
                 color = TextSecondary,
-                fontSize = 12.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.width(176.dp)
+                modifier = Modifier.width(184.dp)
             )
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .horizontalScroll(sharedHScroll),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                for (slotIdx in 0..6) {
+                for (slotIdx in 0..23) {
                     val slotStart = baseSlotMs + slotIdx * halfHourMs
                     Box(
                         modifier = Modifier
-                            .width(170.dp)
+                            .width(180.dp)
                             .clip(RoundedCornerShape(6.dp))
                             .background(CardSurface)
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Text(
                             text = if (slotIdx == 0) "Now (${formatTimeFast(slotStart)})" else formatTimeFast(slotStart),
                             color = if (slotIdx == 0) AccentCyan else TextPrimary,
-                            fontSize = 11.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -2039,19 +2055,19 @@ private fun TvGuideTimelineGrid(
             }
         }
 
-        // Channel + synchronized horizontal EPG schedule rows (capped to 4 items per row for 60fps)
+        // Channel + synchronized horizontal EPG schedule rows (12h / up to 16 programs)
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             itemsIndexed(
                 items = channels,
                 key = { _, r -> r.stableKey }
             ) { _, row ->
                 val ch = row.item.channel
-                val progs = epgPrograms[ch.tvgId].orEmpty().take(4)
+                val progs = epgPrograms[ch.tvgId].orEmpty().take(16)
                 val logo = logoFor(ch)
 
                 Row(
@@ -2071,8 +2087,8 @@ private fun TvGuideTimelineGrid(
                             focusedBorder = Border(BorderStroke(1.5.dp, AccentCyan), shape = RoundedCornerShape(8.dp))
                         ),
                         modifier = Modifier
-                            .width(168.dp)
-                            .height(66.dp)
+                            .width(176.dp)
+                            .height(74.dp)
                             .onFocusChanged {
                                 if (it.isFocused) {
                                     focusedChannel = ch
@@ -2083,7 +2099,7 @@ private fun TvGuideTimelineGrid(
                         Row(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(8.dp),
+                                .padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (logo.isNotBlank()) {
@@ -2092,14 +2108,14 @@ private fun TvGuideTimelineGrid(
                                     imageLoader = imageLoader,
                                     contentDescription = ch.name,
                                     contentScale = ContentScale.Fit,
-                                    modifier = Modifier.size(30.dp)
+                                    modifier = Modifier.size(32.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                             }
                             Text(
                                 text = ch.name,
                                 color = TextPrimary,
-                                fontSize = 12.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
@@ -2113,12 +2129,12 @@ private fun TvGuideTimelineGrid(
                         modifier = Modifier
                             .weight(1f)
                             .horizontalScroll(sharedHScroll),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         for (p in progs) {
                             val isCurrent = nowMs in p.startMs..p.stopMs
                             val durMin = ((p.stopMs - p.startMs) / 60_000L).coerceIn(25L, 120L)
-                            val cardWidth = (durMin * 4.5f).coerceIn(170f, 380f).dp
+                            val cardWidth = (durMin * 4.5f).coerceIn(180f, 390f).dp
                             Surface(
                                 onClick = { onScheduleProgram(ch, p) },
                                 shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
@@ -2133,7 +2149,7 @@ private fun TvGuideTimelineGrid(
                                 ),
                                 modifier = Modifier
                                     .width(cardWidth)
-                                    .height(66.dp)
+                                    .height(74.dp)
                                     .onFocusChanged {
                                         if (it.isFocused) {
                                             focusedChannel = ch
@@ -2144,21 +2160,21 @@ private fun TvGuideTimelineGrid(
                                 Column(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(8.dp),
+                                        .padding(10.dp),
                                     verticalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(
                                         text = "${formatTimeFast(p.startMs)} - ${formatTimeFast(p.stopMs)}",
                                         color = if (isCurrent) AccentCyan else TextSecondary,
-                                        fontSize = 10.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
                                         text = p.title,
                                         color = TextPrimary,
-                                        fontSize = 12.sp,
+                                        fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     if (isCurrent) {
@@ -2169,7 +2185,7 @@ private fun TvGuideTimelineGrid(
                                             trackColor = DividerSubtle,
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .height(2.5.dp)
+                                                .height(3.dp)
                                         )
                                     }
                                 }
