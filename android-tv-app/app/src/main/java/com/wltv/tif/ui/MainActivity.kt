@@ -144,7 +144,7 @@ sealed class UiRow(val stableKey: String, val contentType: Int) {
         UiRow("sep_$listId", 0)
 
     data class ChannelItem(val item: UnifiedChannel, val globalIndex: Int) :
-        UiRow("ch_${item.uniqueKey}_$globalIndex", 1)
+        UiRow("ch_${item.uniqueKey}", 1)
 }
 
 private enum class NavMode {
@@ -609,7 +609,7 @@ private fun WltvUnifiedApp(
         }
     }
 
-    val uiRows = remember(activeUnifiedChannels, navMode, favorites, searchQuery, epgPrograms) {
+    val uiRows = remember(activeUnifiedChannels, visibleLists, navMode, favorites, searchQuery, epgPrograms) {
         val q = searchQuery.trim().lowercase()
         when (navMode) {
             NavMode.ALL_LISTS -> {
@@ -624,9 +624,10 @@ private fun WltvUnifiedApp(
                     }
                 }
                 val grouped = filtered.groupBy { it.value.listId }
-                for ((listId, items) in grouped) {
-                    val listName = items.firstOrNull()?.value?.listName ?: listId
-                    rows.add(UiRow.Separator(listId, listName, items.size))
+                // Iterate in visibleLists order so list reordering immediately reorders sections!
+                for (list in visibleLists) {
+                    val items = grouped[list.id] ?: continue
+                    rows.add(UiRow.Separator(list.id, list.name, items.size))
                     for (indexed in items) {
                         rows.add(UiRow.ChannelItem(indexed.value, indexed.index))
                     }
@@ -800,27 +801,38 @@ private fun WltvUnifiedApp(
                     .background(if (hasActiveVideo) BgObsidianGlass else BgObsidianSolid)
                     .padding(horizontal = 20.dp, vertical = 16.dp)
                     .onPreviewKeyEvent { ev ->
-                        if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-
                         val mListId = movingListId
                         if (mListId != null) {
-                            val idx = allRemoteLists.indexOfFirst { it.id == mListId }
+                            if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent true
+                            val visIdx = visibleLists.indexOfFirst { it.id == mListId }
                             when (ev.key) {
                                 Key.DirectionUp -> {
-                                    if (idx > 0) {
-                                        val mutable = allRemoteLists.toMutableList()
-                                        mutable.add(idx - 1, mutable.removeAt(idx))
-                                        allRemoteLists = mutable
-                                        OrderStore.saveListOrder(context, mutable)
+                                    if (visIdx > 0) {
+                                        val neighborId = visibleLists[visIdx - 1].id
+                                        val a = allRemoteLists.indexOfFirst { it.id == mListId }
+                                        val b = allRemoteLists.indexOfFirst { it.id == neighborId }
+                                        if (a >= 0 && b >= 0) {
+                                            val mutable = allRemoteLists.toMutableList()
+                                            val moved = mutable.removeAt(a)
+                                            mutable.add(b, moved)
+                                            allRemoteLists = mutable
+                                            scope.launch(Dispatchers.IO) { OrderStore.saveListOrder(context, mutable) }
+                                        }
                                     }
                                     return@onPreviewKeyEvent true
                                 }
                                 Key.DirectionDown -> {
-                                    if (idx in 0 until allRemoteLists.lastIndex) {
-                                        val mutable = allRemoteLists.toMutableList()
-                                        mutable.add(idx + 1, mutable.removeAt(idx))
-                                        allRemoteLists = mutable
-                                        OrderStore.saveListOrder(context, mutable)
+                                    if (visIdx in 0 until visibleLists.lastIndex) {
+                                        val neighborId = visibleLists[visIdx + 1].id
+                                        val a = allRemoteLists.indexOfFirst { it.id == mListId }
+                                        val b = allRemoteLists.indexOfFirst { it.id == neighborId }
+                                        if (a >= 0 && b >= 0) {
+                                            val mutable = allRemoteLists.toMutableList()
+                                            val moved = mutable.removeAt(a)
+                                            mutable.add(b, moved)
+                                            allRemoteLists = mutable
+                                            scope.launch(Dispatchers.IO) { OrderStore.saveListOrder(context, mutable) }
+                                        }
                                     }
                                     return@onPreviewKeyEvent true
                                 }
@@ -834,25 +846,38 @@ private fun WltvUnifiedApp(
 
                         val mChKey = movingChannelKey
                         if (mChKey != null) {
-                            val idx = unifiedChannels.indexOfFirst {
+                            if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent true
+                            val actIdx = activeUnifiedChannels.indexOfFirst {
                                 FavoritesStore.keyFor(it.channel) == mChKey
                             }
                             when (ev.key) {
                                 Key.DirectionUp -> {
-                                    if (idx > 0) {
-                                        val mutable = unifiedChannels.toMutableList()
-                                        mutable.add(idx - 1, mutable.removeAt(idx))
-                                        unifiedChannels = mutable
-                                        OrderStore.saveChannelOrder(context, mutable.map { it.channel })
+                                    if (actIdx > 0) {
+                                        val neighborKey = FavoritesStore.keyFor(activeUnifiedChannels[actIdx - 1].channel)
+                                        val a = unifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == mChKey }
+                                        val b = unifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == neighborKey }
+                                        if (a >= 0 && b >= 0) {
+                                            val mutable = unifiedChannels.toMutableList()
+                                            val moved = mutable.removeAt(a)
+                                            mutable.add(b, moved)
+                                            unifiedChannels = mutable
+                                            scope.launch(Dispatchers.IO) { OrderStore.saveChannelOrder(context, mutable.map { it.channel }) }
+                                        }
                                     }
                                     return@onPreviewKeyEvent true
                                 }
                                 Key.DirectionDown -> {
-                                    if (idx in 0 until unifiedChannels.lastIndex) {
-                                        val mutable = unifiedChannels.toMutableList()
-                                        mutable.add(idx + 1, mutable.removeAt(idx))
-                                        unifiedChannels = mutable
-                                        OrderStore.saveChannelOrder(context, mutable.map { it.channel })
+                                    if (actIdx in 0 until activeUnifiedChannels.lastIndex) {
+                                        val neighborKey = FavoritesStore.keyFor(activeUnifiedChannels[actIdx + 1].channel)
+                                        val a = unifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == mChKey }
+                                        val b = unifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == neighborKey }
+                                        if (a >= 0 && b >= 0) {
+                                            val mutable = unifiedChannels.toMutableList()
+                                            val moved = mutable.removeAt(a)
+                                            mutable.add(b, moved)
+                                            unifiedChannels = mutable
+                                            scope.launch(Dispatchers.IO) { OrderStore.saveChannelOrder(context, mutable.map { it.channel }) }
+                                        }
                                     }
                                     return@onPreviewKeyEvent true
                                 }
