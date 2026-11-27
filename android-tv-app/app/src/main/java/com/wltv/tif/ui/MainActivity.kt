@@ -318,6 +318,7 @@ private fun WltvUnifiedApp(
 
     var movingListId by remember { mutableStateOf<String?>(null) }
     var movingChannelKey by remember { mutableStateOf<String?>(null) }
+    var suppressMoveExitKeyUp by remember { mutableStateOf(false) }
 
     var detailChannel by remember { mutableStateOf<WltvChannel?>(null) }
     var detailChannelFullEpg by remember { mutableStateOf<List<EpgProgram>>(emptyList()) }
@@ -801,6 +802,14 @@ private fun WltvUnifiedApp(
                     .background(if (hasActiveVideo) BgObsidianGlass else BgObsidianSolid)
                     .padding(horizontal = 20.dp, vertical = 16.dp)
                     .onPreviewKeyEvent { ev ->
+                        if (suppressMoveExitKeyUp &&
+                            ev.type == KeyEventType.KeyUp &&
+                            (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.Back)
+                        ) {
+                            suppressMoveExitKeyUp = false
+                            return@onPreviewKeyEvent true
+                        }
+
                         val mListId = movingListId
                         if (mListId != null) {
                             if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent true
@@ -836,8 +845,15 @@ private fun WltvUnifiedApp(
                                     }
                                     return@onPreviewKeyEvent true
                                 }
-                                Key.DirectionCenter, Key.Enter, Key.Back -> {
+                                Key.DirectionCenter, Key.Enter -> {
+                                    if (ev.nativeKeyEvent.repeatCount > 0) return@onPreviewKeyEvent true
                                     movingListId = null
+                                    suppressMoveExitKeyUp = true
+                                    return@onPreviewKeyEvent true
+                                }
+                                Key.Back -> {
+                                    movingListId = null
+                                    suppressMoveExitKeyUp = true
                                     return@onPreviewKeyEvent true
                                 }
                                 else -> return@onPreviewKeyEvent true
@@ -847,13 +863,21 @@ private fun WltvUnifiedApp(
                         val mChKey = movingChannelKey
                         if (mChKey != null) {
                             if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent true
-                            val actIdx = activeUnifiedChannels.indexOfFirst {
+                            val currentItem = activeUnifiedChannels.firstOrNull {
+                                FavoritesStore.keyFor(it.channel) == mChKey
+                            }
+                            val sameListChannels = if (currentItem != null) {
+                                activeUnifiedChannels.filter { it.listId == currentItem.listId }
+                            } else {
+                                emptyList()
+                            }
+                            val actIdx = sameListChannels.indexOfFirst {
                                 FavoritesStore.keyFor(it.channel) == mChKey
                             }
                             when (ev.key) {
                                 Key.DirectionUp -> {
                                     if (actIdx > 0) {
-                                        val neighborKey = FavoritesStore.keyFor(activeUnifiedChannels[actIdx - 1].channel)
+                                        val neighborKey = FavoritesStore.keyFor(sameListChannels[actIdx - 1].channel)
                                         val a = unifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == mChKey }
                                         val b = unifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == neighborKey }
                                         if (a >= 0 && b >= 0) {
@@ -867,8 +891,8 @@ private fun WltvUnifiedApp(
                                     return@onPreviewKeyEvent true
                                 }
                                 Key.DirectionDown -> {
-                                    if (actIdx in 0 until activeUnifiedChannels.lastIndex) {
-                                        val neighborKey = FavoritesStore.keyFor(activeUnifiedChannels[actIdx + 1].channel)
+                                    if (actIdx in 0 until sameListChannels.lastIndex) {
+                                        val neighborKey = FavoritesStore.keyFor(sameListChannels[actIdx + 1].channel)
                                         val a = unifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == mChKey }
                                         val b = unifiedChannels.indexOfFirst { FavoritesStore.keyFor(it.channel) == neighborKey }
                                         if (a >= 0 && b >= 0) {
@@ -881,8 +905,15 @@ private fun WltvUnifiedApp(
                                     }
                                     return@onPreviewKeyEvent true
                                 }
-                                Key.DirectionCenter, Key.Enter, Key.Back -> {
+                                Key.DirectionCenter, Key.Enter -> {
+                                    if (ev.nativeKeyEvent.repeatCount > 0) return@onPreviewKeyEvent true
                                     movingChannelKey = null
+                                    suppressMoveExitKeyUp = true
+                                    return@onPreviewKeyEvent true
+                                }
+                                Key.Back -> {
+                                    movingChannelKey = null
+                                    suppressMoveExitKeyUp = true
                                     return@onPreviewKeyEvent true
                                 }
                                 else -> return@onPreviewKeyEvent true
