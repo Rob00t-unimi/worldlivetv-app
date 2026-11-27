@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">WorldLiveTV TIF</string>
-    <string name="tv_input_label">WorldLiveTV</string>
+    <string name="app_name">WorldLiveTV</string>
+    <string name="tv_input_label">WorldLiveTV App</string>
 </resources>
