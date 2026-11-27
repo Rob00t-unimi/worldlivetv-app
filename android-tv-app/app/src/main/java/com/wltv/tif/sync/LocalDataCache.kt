@@ -112,6 +112,7 @@ object LocalDataCache {
                     arr.put(JSONObject().apply {
                         put("title", p.title)
                         put("desc", p.desc)
+                        put("icon", p.icon)
                         put("startMs", p.startMs)
                         put("stopMs", p.stopMs)
                     })
@@ -149,7 +150,7 @@ object LocalDataCache {
                         put(k, buildList {
                             for (i in 0 until arr.length()) {
                                 val p = arr.getJSONObject(i)
-                                add(EpgProgram(p.optString("title"), p.optString("desc"), p.optLong("startMs"), p.optLong("stopMs")))
+                                add(EpgProgram(p.optString("title"), p.optString("desc"), p.optLong("startMs"), p.optLong("stopMs"), p.optString("icon")))
                             }
                         })
                     }

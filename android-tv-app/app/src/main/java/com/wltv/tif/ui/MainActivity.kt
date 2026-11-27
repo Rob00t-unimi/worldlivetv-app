@@ -13,6 +13,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,9 +28,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -64,6 +65,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -141,7 +143,7 @@ class MainActivity : ComponentActivity() {
     private var isBuffering by mutableStateOf(false)
     private var currentPlayingIndex by mutableIntStateOf(-1)
     private var zapSignal by mutableIntStateOf(0)
-    private var favToggleSignal by mutableIntStateOf(0)
+    private var osdProgramOffset by mutableIntStateOf(0)
     private var modalOpen by mutableStateOf(false)
     private var movingActive by mutableStateOf(false)
     private var osdJob: Job? = null
@@ -169,12 +171,13 @@ class MainActivity : ComponentActivity() {
                     isBuffering = isBuffering,
                     currentPlayingIndex = currentPlayingIndex,
                     zapSignal = zapSignal,
-                    favToggleSignal = favToggleSignal,
+                    osdProgramOffset = osdProgramOffset,
                     onModalStateChanged = { modalOpen = it },
                     onMovingStateChanged = { movingActive = it },
                     onSetBuffering = { isBuffering = it },
                     onVideoStarted = { idx ->
                         currentPlayingIndex = idx
+                        osdProgramOffset = 0
                         hasActiveVideo = true
                         showMenuOverlay = false
                         revealOsdTemporarily()
@@ -212,11 +215,20 @@ class MainActivity : ComponentActivity() {
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    favToggleSignal += 1
+                    osdProgramOffset += 1
                     revealOsdTemporarily()
                     return true
                 }
-                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MENU -> {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (osdProgramOffset > 0) {
+                        osdProgramOffset -= 1
+                        revealOsdTemporarily()
+                    } else {
+                        showMenuOverlay = true
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> {
                     showMenuOverlay = true
                     return true
                 }
@@ -251,7 +263,7 @@ private fun WltvUnifiedApp(
     isBuffering: Boolean,
     currentPlayingIndex: Int,
     zapSignal: Int,
-    favToggleSignal: Int,
+    osdProgramOffset: Int,
     onModalStateChanged: (Boolean) -> Unit,
     onMovingStateChanged: (Boolean) -> Unit,
     onSetBuffering: (Boolean) -> Unit,
@@ -284,8 +296,9 @@ private fun WltvUnifiedApp(
     var isLoading by remember { mutableStateOf(true) }
     var statusLabel by remember { mutableStateOf("Loading WorldLiveTV...") }
     var tuneJob by remember { mutableStateOf<Job?>(null) }
+    var scheduledSwitchJob by remember { mutableStateOf<Job?>(null) }
+    var autoPlayedInitial by remember { mutableStateOf(false) }
     var lastHandledZap by remember { mutableIntStateOf(0) }
-    var lastHandledFav by remember { mutableIntStateOf(0) }
 
     val visibleLists = remember(allRemoteLists, enabledListIds) {
         allRemoteLists.filter { enabledListIds.contains(it.id) }
@@ -316,6 +329,8 @@ private fun WltvUnifiedApp(
         if (activeUnifiedChannels.isEmpty()) return
         val safeIdx = ((index % activeUnifiedChannels.size) + activeUnifiedChannels.size) % activeUnifiedChannels.size
         val target = activeUnifiedChannels[safeIdx].channel
+        OrderStore.saveLastChannelKey(context, FavoritesStore.keyFor(target))
+        searchQuery = "" // Auto-clear search after selecting a channel
         onVideoStarted(safeIdx)
         onSetBuffering(true)
 
@@ -359,21 +374,38 @@ private fun WltvUnifiedApp(
         })
     }
 
+    fun scheduleAutoSwitch(ch: WltvChannel, prog: EpgProgram) {
+        val delayMs = prog.startMs - System.currentTimeMillis()
+        if (delayMs <= 0L) {
+            val idx = activeUnifiedChannels.indexOfFirst {
+                FavoritesStore.keyFor(it.channel) == FavoritesStore.keyFor(ch)
+            }
+            if (idx >= 0) playChannelAt(idx)
+            return
+        }
+        scheduledSwitchJob?.cancel()
+        scheduledSwitchJob = scope.launch {
+            delay(delayMs)
+            val idx = activeUnifiedChannels.indexOfFirst {
+                FavoritesStore.keyFor(it.channel) == FavoritesStore.keyFor(ch)
+            }
+            if (idx >= 0) {
+                Toast.makeText(context, "Auto-switching to ${ch.name}", Toast.LENGTH_SHORT).show()
+                playChannelAt(idx)
+            }
+        }
+        Toast.makeText(
+            context,
+            "Auto-switch scheduled: ${ch.name} at ${formatTime(prog.startMs)}",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     LaunchedEffect(zapSignal) {
         if (zapSignal != lastHandledZap && activeUnifiedChannels.isNotEmpty()) {
             val delta = zapSignal - lastHandledZap
             lastHandledZap = zapSignal
             playChannelAt(currentPlayingIndex + delta)
-        }
-    }
-
-    LaunchedEffect(favToggleSignal) {
-        if (favToggleSignal != lastHandledFav) {
-            lastHandledFav = favToggleSignal
-            activeUnifiedChannels.getOrNull(currentPlayingIndex)?.channel?.let { ch ->
-                FavoritesStore.toggleFavorite(context, ch)
-                favorites = FavoritesStore.getFavorites(context)
-            }
         }
     }
 
@@ -400,6 +432,22 @@ private fun WltvUnifiedApp(
         if (cachedEpg != null) {
             epgIcons = cachedEpg.icons
             epgPrograms = cachedEpg.programs
+        }
+
+        // Auto-start on last watched channel like a real TV
+        if (!autoPlayedInitial && cachedChannels.isNotEmpty()) {
+            val lastKey = OrderStore.getLastChannelKey(context)
+            if (!lastKey.isNullOrBlank()) {
+                val activeList = cachedChannels.filter {
+                    enabledListIds.contains(it.listId) &&
+                        !ChannelBlacklist.isHidden(context, ChannelBlacklist.keyFor(it.channel.broadcaster, it.channel.channel, it.channel.channelId))
+                }
+                val idx = activeList.indexOfFirst { FavoritesStore.keyFor(it.channel) == lastKey }
+                if (idx >= 0) {
+                    autoPlayedInitial = true
+                    playChannelAt(idx)
+                }
+            }
         }
 
         scope.launch { runCatching { WltvBridge.checkHotfix(context) } }
@@ -445,7 +493,7 @@ private fun WltvUnifiedApp(
 
             val tvgIds = finalUnified.mapNotNull { it.channel.tvgId.takeIf(String::isNotBlank) }.distinct()
             if (tvgIds.isNotEmpty()) {
-                val bundle = runCatching { WltvBridge.fetchEpgData(context, tvgIds, 8) }.getOrNull()
+                val bundle = runCatching { WltvBridge.fetchEpgData(context, tvgIds, 50) }.getOrNull()
                 if (bundle != null) {
                     epgIcons = bundle.icons
                     epgPrograms = bundle.programs
@@ -554,7 +602,9 @@ private fun WltvUnifiedApp(
                 val ch = playingItem.channel
                 val progs = epgPrograms[ch.tvgId].orEmpty()
                 val nowMs = System.currentTimeMillis()
-                val cur = progs.firstOrNull { nowMs in it.startMs..it.stopMs } ?: progs.firstOrNull()
+                val currentIdx = progs.indexOfFirst { nowMs in it.startMs..it.stopMs }.let { if (it >= 0) it else 0 }
+                val targetIdx = (currentIdx + osdProgramOffset).coerceIn(0, (progs.size - 1).coerceAtLeast(0))
+                val displayedProg = progs.getOrNull(targetIdx)
                 val isFav = favorites.any { FavoritesStore.keyFor(it) == FavoritesStore.keyFor(ch) }
                 val logo = logoFor(ch)
 
@@ -580,38 +630,33 @@ private fun WltvUnifiedApp(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${if (ch.tvgChNo.isNotBlank()) "${ch.tvgChNo} • " else ""}${ch.name} (${playingItem.listName})",
+                            text = "${if (ch.tvgChNo.isNotBlank()) "${ch.tvgChNo} • " else ""}${ch.name}",
                             color = Color.White,
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (cur != null && cur.title.isNotBlank()) {
+                        if (displayedProg != null && displayedProg.title.isNotBlank()) {
                             Text(
-                                text = cur.title,
+                                text = displayedProg.title,
                                 color = Color(0xFF4FC3F7),
                                 fontSize = 15.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            ProgramTimeProgressRow(cur, nowMs)
-                            if (cur.desc.isNotBlank()) {
+                            ProgramTimeProgressRow(displayedProg, nowMs)
+                            val cleanDesc = cleanEpgDesc(displayedProg.desc)
+                            if (cleanDesc.isNotBlank()) {
                                 Text(
-                                    text = cur.desc,
+                                    text = cleanDesc,
                                     color = Color(0xFFC9D1D9),
                                     fontSize = 13.sp,
-                                    maxLines = 2,
+                                    maxLines = 3,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
-                        Text(
-                            text = "UP/DOWN: Zap  •  BACK/LEFT: Channels  •  RIGHT: Favorite",
-                            color = Color(0xFF8B949E),
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(top = 4.dp)
-                        )
                     }
                     Text(
                         text = if (isFav) "★" else "☆",
@@ -898,7 +943,7 @@ private fun WltvUnifiedApp(
                             logoFor = ::logoFor,
                             imageLoader = imageLoader,
                             onPlay = { globalIdx -> playChannelAt(globalIdx) },
-                            onProgramClick = { ch -> detailChannel = ch }
+                            onScheduleProgram = { ch, prog -> scheduleAutoSwitch(ch, prog) }
                         )
                     } else {
                         LazyColumn(
@@ -1048,26 +1093,41 @@ private fun WltvUnifiedApp(
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 itemsIndexed(progs) { _, p ->
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(Color(0xFF0E1117))
-                                            .padding(12.dp)
+                                    val isFuture = p.startMs > System.currentTimeMillis()
+                                    Surface(
+                                        onClick = {
+                                            if (isFuture) {
+                                                scheduleAutoSwitch(ch, p)
+                                            }
+                                        },
+                                        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                        colors = ClickableSurfaceDefaults.colors(
+                                            containerColor = Color(0xFF0E1117),
+                                            focusedContainerColor = Color(0xFF212936),
+                                            contentColor = Color.White,
+                                            focusedContentColor = Color.White
+                                        ),
+                                        border = ClickableSurfaceDefaults.border(
+                                            focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(8.dp))
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text(
-                                            text = "${formatTime(p.startMs)} - ${formatTime(p.stopMs)}   ${p.title}",
-                                            color = Color.White,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        if (p.desc.isNotBlank()) {
-                                            Spacer(modifier = Modifier.height(4.dp))
+                                        Column(modifier = Modifier.padding(12.dp)) {
                                             Text(
-                                                text = p.desc,
-                                                color = Color(0xFFC9D1D9),
-                                                fontSize = 13.sp
+                                                text = "${formatTime(p.startMs)} - ${formatTime(p.stopMs)}   ${p.title}${if (isFuture) "  [OK: Auto-Switch]" else ""}",
+                                                color = Color.White,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold
                                             )
+                                            val cleanDesc = cleanEpgDesc(p.desc)
+                                            if (cleanDesc.isNotBlank()) {
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Text(
+                                                    text = cleanDesc,
+                                                    color = Color(0xFFC9D1D9),
+                                                    fontSize = 13.sp
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1444,9 +1504,10 @@ private fun ChannelRowCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         ProgramTimeProgressRow(currentProg, nowMs)
-                        if (currentProg.desc.isNotBlank()) {
+                        val cleanDesc = cleanEpgDesc(currentProg.desc)
+                        if (cleanDesc.isNotBlank()) {
                             Text(
-                                text = currentProg.desc,
+                                text = cleanDesc,
                                 color = Color(0xFF9BA3AF),
                                 fontSize = 12.sp,
                                 maxLines = if (isTvGuideMode) 3 else 1,
@@ -1467,20 +1528,23 @@ private fun ChannelRowCard(
             }
         }
 
-        Surface(
-            onClick = onInfo,
-            shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
-            colors = ClickableSurfaceDefaults.colors(
-                containerColor = Color(0xCC161B22),
-                focusedContainerColor = Color(0xFF284B6E),
-                contentColor = Color.White
-            ),
-            border = ClickableSurfaceDefaults.border(
-                focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(10.dp))
-            )
-        ) {
-            Box(modifier = Modifier.padding(12.dp), contentAlignment = Alignment.Center) {
-                Icon(Icons.Default.Info, contentDescription = "Info", modifier = Modifier.size(20.dp))
+        if (programs.isNotEmpty()) {
+            Surface(
+                onClick = onInfo,
+                shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
+                colors = ClickableSurfaceDefaults.colors(
+                    containerColor = Color(0xCC161B22),
+                    focusedContainerColor = Color(0xFF284B6E),
+                    contentColor = Color.White,
+                    focusedContentColor = Color.White
+                ),
+                border = ClickableSurfaceDefaults.border(
+                    focusedBorder = Border(BorderStroke(2.dp, Color(0xFF4FC3F7)), shape = RoundedCornerShape(10.dp))
+                )
+            ) {
+                Box(modifier = Modifier.padding(12.dp), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Info, contentDescription = "Info", modifier = Modifier.size(20.dp))
+                }
             }
         }
 
@@ -1516,15 +1580,74 @@ private fun TvGuideTimelineGrid(
     logoFor: (WltvChannel) -> String,
     imageLoader: coil.ImageLoader,
     onPlay: (Int) -> Unit,
-    onProgramClick: (WltvChannel) -> Unit
+    onScheduleProgram: (WltvChannel, EpgProgram) -> Unit
 ) {
     val context = LocalContext.current
     val nowMs = System.currentTimeMillis()
     val halfHourMs = 30L * 60L * 1000L
     val baseSlotMs = (nowMs / halfHourMs) * halfHourMs
+    val sharedHScroll = rememberScrollState()
+
+    var focusedChannel by remember { mutableStateOf<WltvChannel?>(channels.firstOrNull()?.item?.channel) }
+    var focusedProgram by remember {
+        mutableStateOf(
+            channels.firstOrNull()?.item?.channel?.let { epgPrograms[it.tvgId]?.firstOrNull() }
+        )
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Time slot header row
+        // Top Focus Banner with program poster/image, full info & progress bar
+        focusedProgram?.let { fp ->
+            val fCh = focusedChannel
+            val posterUrl = fp.icon.ifBlank { fCh?.let { logoFor(it) }.orEmpty() }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(116.dp)
+                    .padding(bottom = 10.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xDD161B22))
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (posterUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = LogoCache.lowResRequest(context, posterUrl),
+                        imageLoader = imageLoader,
+                        contentDescription = fp.title,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .size(86.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF0E1117))
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "${fCh?.name ?: ""}  •  ${fp.title}",
+                        color = Color(0xFF4FC3F7),
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    ProgramTimeProgressRow(fp, nowMs)
+                    val cleanDesc = cleanEpgDesc(fp.desc)
+                    if (cleanDesc.isNotBlank()) {
+                        Text(
+                            text = cleanDesc,
+                            color = Color(0xFFC9D1D9),
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        // Synchronized Time Slot Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1538,12 +1661,17 @@ private fun TvGuideTimelineGrid(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.width(190.dp)
             )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                itemsIndexed((0..5).toList()) { _, slotIdx ->
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(sharedHScroll),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                for (slotIdx in 0..9) {
                     val slotStart = baseSlotMs + slotIdx * halfHourMs
                     Box(
                         modifier = Modifier
-                            .width(190.dp)
+                            .width(180.dp)
                             .clip(RoundedCornerShape(6.dp))
                             .background(Color(0xFF1F2633))
                             .padding(horizontal = 10.dp, vertical = 6.dp)
@@ -1559,7 +1687,7 @@ private fun TvGuideTimelineGrid(
             }
         }
 
-        // Channel + horizontal EPG schedule rows
+        // Channel + synchronized horizontal EPG schedule rows
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 24.dp),
@@ -1574,7 +1702,6 @@ private fun TvGuideTimelineGrid(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Pinned left channel cell (click to play)
                     Surface(
                         onClick = { onPlay(row.globalIndex) },
                         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
@@ -1590,6 +1717,12 @@ private fun TvGuideTimelineGrid(
                         modifier = Modifier
                             .width(182.dp)
                             .height(74.dp)
+                            .onFocusChanged {
+                                if (it.isFocused) {
+                                    focusedChannel = ch
+                                    focusedProgram = progs.firstOrNull { p -> nowMs in p.startMs..p.stopMs } ?: progs.firstOrNull()
+                                }
+                            }
                     ) {
                         Row(
                             modifier = Modifier
@@ -1620,17 +1753,19 @@ private fun TvGuideTimelineGrid(
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    // Horizontal programs timeline
-                    LazyRow(
-                        modifier = Modifier.weight(1f),
+                    // Shared horizontalScroll keeps ALL channel rows aligned to the time header!
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(sharedHScroll),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        itemsIndexed(progs) { _, p ->
+                        for (p in progs) {
                             val isCurrent = nowMs in p.startMs..p.stopMs
                             val durMin = ((p.stopMs - p.startMs) / 60_000L).coerceIn(20L, 180L)
-                            val cardWidth = (durMin * 3.5f).coerceIn(170f, 340f).dp
+                            val cardWidth = (durMin * 6f).coerceIn(180f, 540f).dp
                             Surface(
-                                onClick = { onProgramClick(ch) },
+                                onClick = { onScheduleProgram(ch, p) },
                                 shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                                 colors = ClickableSurfaceDefaults.colors(
                                     containerColor = if (isCurrent) Color(0xFF1F3A52) else Color(0xCC161B22),
@@ -1644,6 +1779,12 @@ private fun TvGuideTimelineGrid(
                                 modifier = Modifier
                                     .width(cardWidth)
                                     .height(74.dp)
+                                    .onFocusChanged {
+                                        if (it.isFocused) {
+                                            focusedChannel = ch
+                                            focusedProgram = p
+                                        }
+                                    }
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -1675,14 +1816,17 @@ private fun TvGuideTimelineGrid(
                                                 .fillMaxWidth()
                                                 .height(3.dp)
                                         )
-                                    } else if (p.desc.isNotBlank()) {
-                                        Text(
-                                            text = p.desc,
-                                            color = Color(0xFF9BA3AF),
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                    } else {
+                                        val cleanDesc = cleanEpgDesc(p.desc)
+                                        if (cleanDesc.isNotBlank()) {
+                                            Text(
+                                                text = cleanDesc,
+                                                color = Color(0xFF9BA3AF),
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1692,6 +1836,10 @@ private fun TvGuideTimelineGrid(
             }
         }
     }
+}
+
+private fun cleanEpgDesc(desc: String): String {
+    return desc.replace(Regex("(?i)\\bepg\\s+by\\s+[^\\n\\r]*"), "").trim()
 }
 
 private fun formatTime(ms: Long): String {

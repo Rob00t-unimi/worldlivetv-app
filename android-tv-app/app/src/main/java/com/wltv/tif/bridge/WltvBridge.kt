@@ -35,7 +35,8 @@ data class EpgProgram(
     val title: String,
     val desc: String,
     val startMs: Long,
-    val stopMs: Long
+    val stopMs: Long,
+    val icon: String = ""
 )
 
 data class EpgBundle(
@@ -167,7 +168,8 @@ object WltvBridge {
                                     title = p.optString("title"),
                                     desc = p.optString("desc"),
                                     startMs = p.optLong("startMs"),
-                                    stopMs = p.optLong("stopMs")
+                                    stopMs = p.optLong("stopMs"),
+                                    icon = p.optString("icon")
                                 )
                             )
                         }

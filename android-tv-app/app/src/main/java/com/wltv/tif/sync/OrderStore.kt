@@ -10,6 +10,19 @@ object OrderStore {
     private const val KEY_LIST_ORDER = "list_order"
     private const val KEY_CHANNEL_ORDER = "channel_order"
     private const val KEY_ENABLED_LISTS = "enabled_lists"
+    private const val KEY_LAST_CHANNEL = "last_channel_key"
+
+    fun getLastChannelKey(context: Context): String? {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_CHANNEL, null)
+    }
+
+    fun saveLastChannelKey(context: Context, key: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_CHANNEL, key)
+            .apply()
+    }
 
     fun applyListOrder(context: Context, lists: List<WltvList>): List<WltvList> {
         val order = loadStringList(context, KEY_LIST_ORDER)

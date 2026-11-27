@@ -308,9 +308,13 @@ def fetch_epg_data(channel_ids_json: str, max_per_channel: int = 10) -> str:
                     if len(lst) < max_per_channel:
                         title_el = elem.find("title")
                         desc_el = elem.find("desc")
+                        icon_el = elem.find("icon")
+                        raw_desc = desc_el.text if desc_el is not None and desc_el.text else ""
+                        clean_desc = re.sub(r"(?i)\bepg\s+by\s+[^\n\r]*", "", raw_desc).strip()
                         lst.append({
                             "title": title_el.text if title_el is not None and title_el.text else "",
-                            "desc": desc_el.text if desc_el is not None and desc_el.text else "",
+                            "desc": clean_desc,
+                            "icon": icon_el.attrib.get("src", "") if icon_el is not None else "",
                             "startMs": start_ms,
                             "stopMs": stop_ms,
                         })
