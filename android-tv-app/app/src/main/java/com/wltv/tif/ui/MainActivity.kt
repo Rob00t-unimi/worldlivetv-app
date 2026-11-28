@@ -100,10 +100,12 @@ import androidx.tv.material3.Text
 import androidx.tv.material3.darkColorScheme
 import coil.compose.AsyncImage
 import com.wltv.tif.bridge.EpgProgram
+import com.wltv.tif.bridge.ResolvedStream
 import com.wltv.tif.bridge.WltvBridge
 import com.wltv.tif.bridge.WltvChannel
 import com.wltv.tif.bridge.WltvList
 import com.wltv.tif.player.ExoPlayerBuilder
+import com.wltv.tif.player.TimeshiftManager
 import com.wltv.tif.sync.ChannelBlacklist
 import com.wltv.tif.sync.FavoritesStore
 import com.wltv.tif.sync.HomeChannelManager
@@ -166,6 +168,8 @@ class MainActivity : ComponentActivity() {
     private var hasActiveVideo by mutableStateOf(false)
     private var isBuffering by mutableStateOf(false)
     private var isPaused by mutableStateOf(false)
+    private var isTimeshiftPlaying by mutableStateOf(false)
+    private var currentResolvedStream: ResolvedStream? = null
     private var currentPlayingIndex by mutableIntStateOf(-1)
     private var zapSignal by mutableIntStateOf(0)
     private var osdProgramOffset by mutableIntStateOf(0)
@@ -203,6 +207,7 @@ class MainActivity : ComponentActivity() {
                     hasActiveVideo = hasActiveVideo,
                     isBuffering = isBuffering,
                     isPaused = isPaused,
+                    isTimeshiftPlaying = isTimeshiftPlaying,
                     currentPlayingIndex = currentPlayingIndex,
                     zapSignal = zapSignal,
                     osdProgramOffset = osdProgramOffset,
@@ -212,10 +217,15 @@ class MainActivity : ComponentActivity() {
                     onMovingStateChanged = { movingActive = it },
                     onSetBuffering = { isBuffering = it },
                     onSetPaused = { isPaused = it },
+                    onStreamResolved = { stream ->
+                        currentResolvedStream = stream
+                        isTimeshiftPlaying = false
+                    },
                     onVideoStarted = { idx ->
                         currentPlayingIndex = idx
                         osdProgramOffset = 0
                         isPaused = false
+                        isTimeshiftPlaying = false
                         hasActiveVideo = true
                         showMenuOverlay = false
                         revealOsdTemporarily()
@@ -287,31 +297,43 @@ class MainActivity : ComponentActivity() {
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                    player?.let { p ->
+                    val p = player
+                    if (p != null) {
                         if (p.isPlaying || p.playWhenReady) {
-                            p.pause()
-                            isPaused = true
-                            showOsd = true
-                            osdJob?.cancel()
+                            pauseLiveWithTimeshift()
                         } else {
-                            p.play()
-                            isPaused = false
-                            revealOsdTemporarily()
+                            resumeLiveWithTimeshift()
                         }
                     }
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                    player?.pause()
-                    isPaused = true
-                    showOsd = true
-                    osdJob?.cancel()
+                    pauseLiveWithTimeshift()
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                    player?.play()
-                    isPaused = false
-                    revealOsdTemporarily()
+                    resumeLiveWithTimeshift()
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    player?.let { p ->
+                        if (p.isCurrentMediaItemSeekable) {
+                            val target = (p.currentPosition - 15_000L).coerceAtLeast(0L)
+                            p.seekTo(target)
+                            revealOsdTemporarily()
+                        }
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    player?.let { p ->
+                        if (p.isCurrentMediaItemSeekable) {
+                            val dur = p.duration
+                            val target = if (dur > 0L) (p.currentPosition + 15_000L).coerceAtMost(dur) else p.currentPosition + 15_000L
+                            p.seekTo(target)
+                            revealOsdTemporarily()
+                        }
+                    }
                     return true
                 }
                 KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BACK -> {
@@ -326,6 +348,44 @@ class MainActivity : ComponentActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
+    private fun pauseLiveWithTimeshift() {
+        player?.pause()
+        isPaused = true
+        showOsd = true
+        osdJob?.cancel()
+        currentResolvedStream?.let { TimeshiftManager.startRecording(this, it) }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun resumeLiveWithTimeshift() {
+        val p = player ?: return
+        val pausedMs = if (TimeshiftManager.getPauseStartedMs() > 0L) {
+            System.currentTimeMillis() - TimeshiftManager.getPauseStartedMs()
+        } else 0L
+        val localPlaylistUrl = TimeshiftManager.getLocalPlaylistUrl()
+        if (!TimeshiftManager.isTimeshiftActive() && pausedMs > 12_000L && localPlaylistUrl != null) {
+            val tsStream = ResolvedStream(
+                url = localPlaylistUrl,
+                title = currentResolvedStream?.title ?: "Timeshift",
+                manifestType = "hls",
+                licenseKey = "",
+                streamHeaders = emptyMap(),
+                manifestHeaders = emptyMap()
+            )
+            val source = ExoPlayerBuilder.buildMediaSource(tsStream)
+            p.setMediaSource(source)
+            p.seekTo(0L)
+            p.prepare()
+            p.playWhenReady = true
+            TimeshiftManager.markTimeshiftPlayback(true)
+            isTimeshiftPlaying = true
+        } else {
+            p.play()
+        }
+        isPaused = false
+        revealOsdTemporarily()
+    }
+
     override fun onStop() {
         super.onStop()
         player?.pause()
@@ -333,6 +393,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         osdJob?.cancel()
+        TimeshiftManager.stopAndCleanup(this)
         player?.release()
         player = null
         super.onDestroy()
@@ -348,6 +409,7 @@ private fun WltvUnifiedApp(
     hasActiveVideo: Boolean,
     isBuffering: Boolean,
     isPaused: Boolean,
+    isTimeshiftPlaying: Boolean,
     currentPlayingIndex: Int,
     zapSignal: Int,
     osdProgramOffset: Int,
@@ -357,6 +419,7 @@ private fun WltvUnifiedApp(
     onMovingStateChanged: (Boolean) -> Unit,
     onSetBuffering: (Boolean) -> Unit,
     onSetPaused: (Boolean) -> Unit,
+    onStreamResolved: (ResolvedStream?) -> Unit,
     onVideoStarted: (Int) -> Unit
 ) {
     val context = LocalContext.current
@@ -450,6 +513,8 @@ private fun WltvUnifiedApp(
         val target = activeUnifiedChannels[safeIdx].channel
         OrderStore.saveLastChannelKey(context, FavoritesStore.keyFor(target))
         if (searchQuery.isNotEmpty()) searchQuery = ""
+        TimeshiftManager.stopAndCleanup(context)
+        onStreamResolved(null)
         onVideoStarted(safeIdx)
         onSetBuffering(true)
 
@@ -469,6 +534,7 @@ private fun WltvUnifiedApp(
                 Toast.makeText(context, s.unavailableFmt(target.name), Toast.LENGTH_SHORT).show()
                 return@launch
             }
+            onStreamResolved(resolved)
             val source = ExoPlayerBuilder.buildMediaSource(resolved)
             player.stop()
             player.setMediaSource(source)
@@ -814,7 +880,7 @@ private fun WltvUnifiedApp(
             )
         }
 
-        if (isPaused && hasActiveVideo && !showMenuOverlay) {
+        if ((isPaused || isTimeshiftPlaying) && hasActiveVideo && !showMenuOverlay) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -824,8 +890,12 @@ private fun WltvUnifiedApp(
                     .border(1.5.dp, AccentCyan, RoundedCornerShape(10.dp))
                     .padding(horizontal = 18.dp, vertical = 10.dp)
             ) {
+                val badgeText = when {
+                    isPaused -> if (appLanguage == AppLang.IT) "⏸  IN PAUSA (Timeshift)" else "⏸  PAUSED (Timeshift)"
+                    else -> "⏪  TIMESHIFT"
+                }
                 Text(
-                    text = if (appLanguage == AppLang.IT) "⏸  IN PAUSA" else "⏸  PAUSED",
+                    text = badgeText,
                     color = AccentCyan,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
