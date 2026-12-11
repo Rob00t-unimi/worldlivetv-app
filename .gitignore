@@ -8,6 +8,7 @@ python-core/data/
 
 # Android / Gradle
 android-tv-app/.gradle/
+android-tv-app/.kotlin/
 android-tv-app/local.properties
 android-tv-app/build/
 android-tv-app/app/build/
@@ -15,5 +16,8 @@ android-tv-app/.idea/
 *.iml
 *.apk
 *.aab
+*.jks
+*.keystore
+keystore.properties
 .DS_Store
 Thumbs.db

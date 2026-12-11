@@ -2,6 +2,16 @@
 
 A standalone **Android TV** IPTV application built with **Jetpack Compose for TV**, **Media3 ExoPlayer**, **Chaquopy (Python)**, and **TV Input Framework (TIF)** support — forked from [`Rob00t-unimi/worldlivetv-tif`](https://github.com/Rob00t-unimi/worldlivetv-tif).
 
+## Download & Install (Prebuilt APK)
+
+Download the latest ready-to-install APK from [**GitHub Releases**](https://github.com/Rob00t-unimi/worldlivetv-app/releases/latest) (no compilation needed):
+
+- **On Android TV / Firestick**: sideload the downloaded `.apk` via Downloader, Send Files to TV, or USB.
+- **Via ADB**:
+  ```bash
+  adb install -r worldlivetv-app-v*.apk
+  ```
+
 ---
 
 ## Credits & Upstream Sources
